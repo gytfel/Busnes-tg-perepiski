@@ -27,7 +27,7 @@ from app.export import (
     part_caption,
     part_filename,
 )
-from app.utils import esc
+from app.utils import esc, esc_limit, fmt_ts, human_size
 
 logger = logging.getLogger(__name__)
 router = Router(name="commands")
@@ -93,27 +93,20 @@ HELP_TEXT = (
     "вашу собственную переписку. Соблюдайте законы вашей страны о записи переписки."
 )
 
+TERMS_TEXT = (
+    "📄 <b>Условия использования</b>\n\n"
+    "Бот работает только с аккаунтами, которые сами подключили его через "
+    "Telegram Business (или в разрешённых группах при наличии подписки), и "
+    "сохраняет проходящие сообщения для последующего восстановления, поиска и экспорта.\n\n"
+    "Вы самостоятельно несёте ответственность за соблюдение законов вашей страны "
+    "о записи переписки и уведомлении собеседников."
+)
+
 SEARCH_LIMIT = 20
 
 
 class SearchStates(StatesGroup):
     waiting_query = State()
-
-
-def _fmt_ts(ts: int) -> str:
-    try:
-        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M")
-    except Exception:
-        return "—"
-
-
-def _human_size(num: int) -> str:
-    size = float(num)
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
-        if size < 1024 or unit == "ГБ":
-            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} ГБ"
 
 
 # --- Общие действия (вызываются и кнопкой, и командой) ---------------------
@@ -158,16 +151,22 @@ async def _do_search(message: Message, db: Database, query: str) -> None:
         )
         return
 
-    lines = [f"🔍 Найдено (до {SEARCH_LIMIT}) по «{esc(query)}»:", ""]
+    header = f"🔍 Найдено (до {SEARCH_LIMIT}) по «{esc_limit(query, 120)}»:\n"
+    lines = [header]
+    total_len = len(header)
     for m in results:
         who = "Вы" if m.outgoing else (m.from_name or "собеседник")
-        snippet = (m.text or "")[:200]
-        lines.append(
-            f"💬 <b>{esc(m.chat_title or '—')}</b> · {esc(who)} · {_fmt_ts(m.date)}"
+        block = (
+            f"💬 <b>{esc_limit(m.chat_title or '—', 80)}</b> · "
+            f"{esc_limit(who, 80)} · {fmt_ts(m.date)}\n"
+            + (esc_limit(m.text, 300) or "<i>(без текста)</i>")
+            + "\n"
         )
-        lines.append(esc(snippet) or "<i>(без текста)</i>")
-        lines.append("")
-    await message.answer("\n".join(lines)[:4096], reply_markup=kb.main_menu())
+        if total_len + len(block) + 1 > 4000:
+            break
+        lines.append(block)
+        total_len += len(block) + 1
+    await message.answer("\n".join(lines), reply_markup=kb.main_menu())
 
 
 async def _request_export_clear(message: Message, db: Database) -> None:
@@ -280,7 +279,7 @@ async def _do_export(
             conn_note = " и запись о подключении" if conn_count else ""
             await reply_target.answer(
                 f"🧹 <b>Ваши данные очищены.</b>\n"
-                f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{_human_size(freed)}.\n\n"
+                f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{human_size(freed)}.\n\n"
                 "Локальные копии вложений из этого экспорта также удалены с сервера.\n"
                 "Бот сам восстановит подключение при следующем событии, переписка "
                 "продолжит сохраняться.",
@@ -307,6 +306,12 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
 async def cmd_paysupport(message: Message, config: Config, state: FSMContext) -> None:
     await state.clear()
     await message.answer(esc(config.paysupport_text))
+
+
+@router.message(Command("terms"))
+async def cmd_terms(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(TERMS_TEXT)
 
 
 @router.message(Command("status"))

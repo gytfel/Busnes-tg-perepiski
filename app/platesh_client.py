@@ -36,6 +36,7 @@ import time
 from contextlib import suppress
 from html import escape
 from typing import Any, Awaitable, Callable, Iterable
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -66,9 +67,19 @@ class PlateshError(Exception):
     pass
 
 
+class PlateshTransientError(PlateshError):
+    """Временная ошибка сервера Platesh/прокси (5xx, невалидный JSON), стоит повторить."""
+
+
+_CACHE_LIMIT = 5000
+
+
 class PlateshClient:
     def __init__(self, base_url: str, api_key: str, bot: str, *, admins: Iterable[int] = (), timeout: float = 15) -> None:
         self.base_url = base_url.rstrip("/")
+        parsed = urlparse(self.base_url)
+        if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            log.warning("PLATESH_URL (%s) использует незашифрованный HTTP по сети!", self.base_url)
         self.bot = bot
         self.admins = {int(a) for a in admins}  # им пейволл не мешает
         self._headers = {"Authorization": f"Bearer {api_key}"}
@@ -112,9 +123,17 @@ class PlateshClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(headers=self._headers, timeout=self._timeout)
         async with self._session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
-            data = await resp.json(content_type=None)
-        if not data.get("ok"):
-            raise PlateshError(data.get("error", f"HTTP {resp.status}"))
+            try:
+                data = await resp.json(content_type=None)
+            except Exception as exc:
+                if resp.status >= 500:
+                    raise PlateshTransientError(f"HTTP {resp.status}") from exc
+                raise PlateshError(f"Некорректный ответ Platesh (HTTP {resp.status})") from exc
+        if not isinstance(data, dict) or not data.get("ok"):
+            err = data.get("error", f"HTTP {resp.status}") if isinstance(data, dict) else f"HTTP {resp.status}"
+            if resp.status >= 500:
+                raise PlateshTransientError(err)
+            raise PlateshError(err)
         return data["result"]
 
     # ------------------------------------------------------------------ счета
@@ -187,6 +206,13 @@ class PlateshClient:
             if cached and cached[0]:
                 return True  # Platesh недоступен — не выгоняем того, кто только что был с доступом
             raise
+        if len(self._access_cache) >= _CACHE_LIMIT:
+            now = time.monotonic()
+            for k, (_, exp) in list(self._access_cache.items()):
+                if exp <= now:
+                    del self._access_cache[k]
+            if len(self._access_cache) >= _CACHE_LIMIT:
+                self._access_cache.clear()
         self._access_cache[key] = (active, time.monotonic() + (ACCESS_TTL if active else NO_ACCESS_TTL))
         return active
 
@@ -237,7 +263,7 @@ class PlateshClient:
         """Шаг 2 — текст и кнопки «⭐ Telegram Stars — 350 ⭐» / «💎 CryptoBot — 4 TON» для одной подписки."""
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        info, offered = await self._offered(None)
+        info, offered = await self._offered(self._offer_products)
         product = next((p for p in offered if p["id"] == product_id), None)
         if product is None:
             return None
@@ -256,7 +282,7 @@ class PlateshClient:
         """Шаг 3 — монеты CryptoBot («💎 TON», «💵 USDT»…) для цены в фиате и «Назад» к способам оплаты."""
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        info, offered = await self._offered(None)
+        info, offered = await self._offered(self._offer_products)
         product = next((p for p in offered if p["id"] == product_id), None)
         crypto = next((m for m in _methods(info, product) if m[0] == "crypto"), None) if product else None
         if crypto is None or not info.get("crypto_assets"):
@@ -299,7 +325,9 @@ class PlateshClient:
         @router.message(F.successful_payment.invoice_payload.startswith(PAYLOAD_PREFIX))
         async def on_paid(message: Message) -> None:
             sp = message.successful_payment
-            # Деньги уже списаны — стараемся донести событие до Platesh, даже если он моргнул.
+            if sp is None or message.from_user is None:
+                return
+            # Деньги уже списаны — стараемся донести событие до Platesh, даже если он вернул 5xx/502.
             for delay in (0, 1, 3, 10, 30):
                 await asyncio.sleep(delay)
                 try:
@@ -314,8 +342,29 @@ class PlateshClient:
                     )
                     self.forget(message.from_user.id)
                     return
-                except (aiohttp.ClientError, asyncio.TimeoutError):
+                except (PlateshTransientError, aiohttp.ClientError, asyncio.TimeoutError):
                     continue
+            log.error(
+                "CRITICAL: оплата Stars %s от user_id=%s (%s %s) не записана в Platesh!",
+                sp.telegram_payment_charge_id, message.from_user.id, sp.total_amount, sp.currency,
+            )
+            with suppress(Exception):
+                await message.answer(
+                    "⚠️ Оплата прошла, но сервер доступа временно не ответил. "
+                    f"Сохраните ID транзакции и напишите в поддержку (/paysupport): "
+                    f"<code>{escape(sp.telegram_payment_charge_id)}</code>"
+                )
+            if message.bot is not None:
+                for admin_id in self.admins:
+                    with suppress(Exception):
+                        await message.bot.send_message(
+                            admin_id,
+                            f"🚨 <b>Оплата Stars не учтена в Platesh!</b>\n"
+                            f"Пользователь: <code>{message.from_user.id}</code>\n"
+                            f"Сумма: {sp.total_amount} {escape(sp.currency)}\n"
+                            f"Чек: <code>{escape(sp.telegram_payment_charge_id)}</code>\n"
+                            f"Выдайте вручную: <code>./run.sh grant {message.from_user.id}</code>",
+                        )
             raise PlateshError(f"Platesh недоступен, оплата {sp.telegram_payment_charge_id} не учтена")
 
         async def show(callback: CallbackQuery, text: str, markup: Any, parse_mode: str | None, *, edit: bool) -> None:
@@ -415,7 +464,9 @@ class PlateshClient:
             user, member = event.new_chat_member.user, event.new_chat_member
             if event.chat.id not in await product_chats() or user.is_bot:
                 return
-            if member.status in ("administrator", "creator") or event.from_user.id == bot.id:
+            if member.status in ("administrator", "creator") or (
+                event.from_user is not None and event.from_user.id == bot.id
+            ):
                 return
             if await self.has_access(user.id, chat_id=event.chat.id):
                 return
@@ -438,6 +489,8 @@ class PlateshClient:
             except TelegramAPIError as exc:
                 log.warning("Не удалось узнать владельца бизнес-подключения %s: %s", connection_id, exc)
                 return None
+            if len(self._business_owners) >= _CACHE_LIMIT:
+                self._business_owners.clear()
             self._business_owners[connection_id] = connection.user.id
         return self._business_owners[connection_id]
 
@@ -465,10 +518,17 @@ class PlateshClient:
         self._method_text, self._coin_text = method_text, coin_text
 
         async def remind_owner(bot: Any, owner_id: int) -> None:
+            now = time.monotonic()
             last = client._business_reminded.get(owner_id)
-            if last is not None and time.monotonic() - last < BUSINESS_REMIND_EVERY:
+            if last is not None and now - last < BUSINESS_REMIND_EVERY:
                 return
-            client._business_reminded[owner_id] = time.monotonic()
+            if len(client._business_reminded) >= _CACHE_LIMIT:
+                for oid, ts in list(client._business_reminded.items()):
+                    if now - ts >= BUSINESS_REMIND_EVERY:
+                        del client._business_reminded[oid]
+                if len(client._business_reminded) >= _CACHE_LIMIT:
+                    client._business_reminded.clear()
+            client._business_reminded[owner_id] = now
             with suppress(Exception):
                 await bot.send_message(owner_id, business_text, reply_markup=await client.offer_markup(products))
 
@@ -585,5 +645,9 @@ def verify_webhook(body: bytes, signature: str | None, secret: str) -> bool:
     """Проверка заголовка X-Platesh-Signature у уведомления на notify_url."""
     if not signature:
         return False
-    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    try:
+        sig_bytes = signature.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest().encode("ascii")
+    return hmac.compare_digest(expected, sig_bytes)
