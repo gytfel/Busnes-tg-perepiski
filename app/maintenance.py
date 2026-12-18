@@ -21,6 +21,7 @@ from app.export import (
     part_caption,
     part_filename,
 )
+from app.media_store import media_dir_size_bytes
 from app.platesh_client import PlateshClient
 from app.utils import human_size
 
@@ -45,7 +46,8 @@ async def run_maintenance(
         "Фоновое обслуживание запущено (авто-выгрузка: %s).",
         "включена" if config.auto_export_mb else "выключена",
     )
-    backoff_until = 0.0
+    owner_backoff: dict[int, float] = {}
+    group_backoff: dict[int, float] = {}
 
     while True:
         await asyncio.sleep(max(30, config.auto_export_check_sec))
@@ -53,43 +55,55 @@ async def run_maintenance(
             if not config.auto_export_mb:
                 continue  # выключено — ждём (может включиться перечиткой .env)
             trigger = int(config.auto_export_mb * 1024 * 1024 * TRIGGER_FRACTION)
-            if db.db_size_bytes() < trigger:
+            used_bytes = db.db_size_bytes() + media_dir_size_bytes()
+            if used_bytes < trigger:
                 continue
-            if time.monotonic() < backoff_until:
-                continue
-            logger.info("БД %s ≥ порога %s — запускаю авто-выгрузку.",
-                        human_size(db.db_size_bytes()), human_size(trigger))
-            if not await _auto_export_all(bot, db, config, platesh):
-                backoff_until = time.monotonic() + FAIL_BACKOFF_SEC
+            logger.info(
+                "Хранилище (БД + медиа) %s ≥ порога %s — запускаю авто-выгрузку.",
+                human_size(used_bytes),
+                human_size(trigger),
+            )
+            await _auto_export_all(bot, db, config, platesh, owner_backoff, group_backoff)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Ошибка авто-выгрузки")
-            backoff_until = time.monotonic() + FAIL_BACKOFF_SEC
 
 
 async def _auto_export_all(
     bot: Bot,
     db: Database,
     config: Config,
-    platesh: PlateshClient | None = None,
-) -> bool:
-    freed_any = False
+    platesh: PlateshClient | None,
+    owner_backoff: dict[int, float],
+    group_backoff: dict[int, float],
+) -> None:
+    now = time.monotonic()
     for owner_id in await db.distinct_owners():
+        if owner_backoff.get(owner_id, 0.0) > now:
+            continue
         if not await is_authorized_user(owner_id, db, config):
             continue
         try:
             if await _auto_export_owner(bot, db, config, owner_id):
-                freed_any = True
+                owner_backoff.pop(owner_id, None)
+            elif await db.count_messages(owner_id) > 0:
+                owner_backoff[owner_id] = now + FAIL_BACKOFF_SEC
         except Exception:
             logger.exception("Авто-выгрузка для %s не удалась", owner_id)
+            owner_backoff[owner_id] = now + FAIL_BACKOFF_SEC
+
     for chat_id in await db.active_group_ids():
+        if group_backoff.get(chat_id, 0.0) > now:
+            continue
         try:
             if await _auto_export_group(bot, db, config, platesh, chat_id):
-                freed_any = True
+                group_backoff.pop(chat_id, None)
+            elif await db.count_group_messages(chat_id) > 0:
+                group_backoff[chat_id] = now + FAIL_BACKOFF_SEC
         except Exception:
             logger.exception("Авто-выгрузка группы %s не удалась", chat_id)
-    return freed_any
+            group_backoff[chat_id] = now + FAIL_BACKOFF_SEC
 
 
 async def _notify(bot: Bot, chat_id: int, text: str) -> None:
@@ -127,22 +141,41 @@ async def _auto_export_owner(
     total_parts = len(parts)
 
     try:
-        for chat_id in targets:
-            for idx, part in enumerate(parts, start=1):
-                await bot.send_document(
-                    chat_id,
-                    FSInputFile(
-                        part.path,
-                        filename=part_filename("auto_perepiska", stamp, idx, total_parts),
-                    ),
-                    caption=part_caption(base_caption, part, idx, total_parts, stats),
-                )
+        # Сначала отправляем владельцу: если архивный канал недоступен, чистку не срываем.
+        for idx, part in enumerate(parts, start=1):
+            await bot.send_document(
+                owner_id,
+                FSInputFile(
+                    part.path,
+                    filename=part_filename("auto_perepiska", stamp, idx, total_parts),
+                ),
+                caption=part_caption(base_caption, part, idx, total_parts, stats),
+            )
     except Exception as exc:
-        logger.warning("Авто-выгрузка: отправка не удалась: %s", exc)
+        logger.warning("Авто-выгрузка: отправка владельцу %s не удалась: %s", owner_id, exc)
         await _notify(bot, owner_id,
                       "⚠️ Авто-выгрузка не удалась (ошибка отправки). "
                       "База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
         return False
+    else:
+        for chat_id in targets:
+            if chat_id == owner_id:
+                continue
+            for idx, part in enumerate(parts, start=1):
+                try:
+                    await bot.send_document(
+                        chat_id,
+                        FSInputFile(
+                            part.path,
+                            filename=part_filename("auto_perepiska", stamp, idx, total_parts),
+                        ),
+                        caption=part_caption(base_caption, part, idx, total_parts, stats),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Авто-выгрузка: не удалось продублировать в архив %s: %s", chat_id, exc
+                    )
+                    break
     finally:
         cleanup_export_parts(parts)
 

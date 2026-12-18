@@ -107,7 +107,7 @@ class _PartWriter:
         fd, path = tempfile.mkstemp(suffix=".html", prefix=f"export_p{part_index}_")
         self._fh: TextIO = os.fdopen(fd, "w", encoding="utf-8")
         self.part = ExportPart(path=path)
-        self.current_chat: str | None = None
+        self.current_chat_key: tuple[int | None, str] | None = None
         self.write(_head(generated, total_messages, part_index=part_index))
 
     def write(self, chunk: str) -> int:
@@ -350,6 +350,7 @@ async def build_export_parts(
     try:
         for idx, m in enumerate(messages):
             chat_title = m.chat_title or "—"
+            chat_key = (getattr(m, "chat_id", None), chat_title)
             header_html = f"<h2>💬 {esc(chat_title)}</h2>"
             header_bytes = len(header_html.encode("utf-8"))
 
@@ -388,7 +389,7 @@ async def build_export_parts(
             can_open_more = (len(finished_parts) + 1) < max_parts
 
             if media is not None:
-                need_header = chat_title != writer.current_chat
+                need_header = chat_key != writer.current_chat_key
                 extra_header = header_bytes if need_header else 0
                 would_overflow_file = (
                     writer.part.file_bytes
@@ -411,7 +412,7 @@ async def build_export_parts(
                         stats.skipped_size += 1
                         att_html = _att_html(m.media_type, " — не вошло по размеру")
 
-            need_header = chat_title != writer.current_chat
+            need_header = chat_key != writer.current_chat_key
             needed_bytes = (
                 (header_bytes if need_header else 0)
                 + len(msg_prefix.encode("utf-8"))
@@ -427,8 +428,8 @@ async def build_export_parts(
                     stats.truncated_msgs = len(messages) - idx
                     break
 
-            if chat_title != writer.current_chat:
-                writer.current_chat = chat_title
+            if chat_key != writer.current_chat_key:
+                writer.current_chat_key = chat_key
                 writer.write(header_html)
 
             writer.write(msg_prefix)

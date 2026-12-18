@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -168,24 +169,25 @@ async def main() -> None:
         )
 
     bot = Bot(**bot_kwargs)
-
-    dp = build_dispatcher(db, config, platesh)
-
-    # Явно подписываемся на все используемые типы апдейтов (Business, группы, команды).
-    allowed_updates = dp.resolve_used_update_types()
-    logger.info("Запуск polling. allowed_updates=%s", allowed_updates)
-
-    me = await bot.get_me()
-    logger.info("Бот @%s запущен (id=%s)", me.username, me.id)
-
-    # Фоновые задачи: авто-выгрузка при приближении БД к лимиту и
-    # перечитка .env для применения изменений без перезапуска.
-    background = [
-        asyncio.create_task(run_maintenance(bot, db, config, platesh)),
-        asyncio.create_task(run_env_reloader(config)),
-    ]
+    background: list[asyncio.Task] = []
 
     try:
+        dp = build_dispatcher(db, config, platesh)
+
+        # Явно подписываемся на все используемые типы апдейтов (Business, группы, команды).
+        allowed_updates = dp.resolve_used_update_types()
+        logger.info("Запуск polling. allowed_updates=%s", allowed_updates)
+
+        me = await bot.get_me()
+        logger.info("Бот @%s запущен (id=%s)", me.username, me.id)
+
+        # Фоновые задачи: авто-выгрузка при приближении БД+медиа к лимиту и
+        # перечитка .env для применения изменений без перезапуска.
+        background = [
+            asyncio.create_task(run_maintenance(bot, db, config, platesh)),
+            asyncio.create_task(run_env_reloader(config)),
+        ]
+
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=allowed_updates)
     finally:
@@ -205,5 +207,10 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         logger.info("Остановлено.")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code == 0:
+            logger.info("Остановлено.")
+        sys.exit(code)
