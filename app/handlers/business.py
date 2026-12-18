@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from datetime import datetime, timezone
@@ -14,7 +13,12 @@ from aiogram.types import BusinessConnection, BusinessMessagesDeleted, FSInputFi
 from app.auth import is_authorized_user, notification_targets
 from app.config import Config
 from app.database import Database, StoredMessage
-from app.export import build_export
+from app.export import (
+    build_export_parts,
+    cleanup_export_parts,
+    part_caption,
+    part_filename,
+)
 from app.media_store import forward_media_now, save_media_copy
 from app.utils import deliver, esc, extract_media, user_title
 
@@ -392,31 +396,42 @@ async def _send_chat_export(
     if not messages:
         return
     budget = config.export_media_mb * 1024 * 1024
-    path = None
+    parts = []
     try:
-        path, stats = await build_export(bot, messages, budget)
+        parts, stats = await build_export_parts(
+            bot,
+            messages,
+            budget,
+            max_parts=config.export_max_parts,
+            max_file_bytes=config.export_part_file_bytes(),
+        )
         stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
         safe_name = re.sub(r"[^\w.-]+", "_", chat_name)[:40].strip("_") or "chat"
-        caption = (
-            f"📦 Переписка с «{chat_name}»: {len(messages)} сообщений, "
+        base_caption = (
+            f"📦 Переписка с «{esc(chat_name)}»: {len(messages)} сообщений, "
             f"встроено медиа: {stats.embedded}."
         )
-        if stats.notes:
-            caption += "\n\n⚠️ " + " ".join(stats.notes)
+        total_parts = len(parts)
         for chat_target in targets:
-            try:
-                document = FSInputFile(path, filename=f"perepiska_{safe_name}_{stamp}.html")
-                await bot.send_document(chat_target, document, caption=caption[:1024])
-            except Exception as exc:
-                logger.warning("Не удалось отправить экспорт чата: %s", exc)
+            for idx, part in enumerate(parts, start=1):
+                try:
+                    document = FSInputFile(
+                        part.path,
+                        filename=part_filename(f"perepiska_{safe_name}", stamp, idx, total_parts),
+                    )
+                    caption = part_caption(base_caption, part, idx, total_parts, stats)
+                    await bot.send_document(chat_target, document, caption=caption)
+                except Exception as exc:
+                    logger.warning(
+                        "Не удалось отправить экспорт чата (часть %s/%s): %s",
+                        idx,
+                        total_parts,
+                        exc,
+                    )
     except Exception as exc:
         logger.exception("Ошибка сборки экспорта чата %s: %s", chat_id, exc)
     finally:
-        if path:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        cleanup_export_parts(parts)
 
 
 async def _notify_bulk_delete(

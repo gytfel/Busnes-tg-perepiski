@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -22,7 +21,12 @@ from app import keyboards as kb
 from app.auth import is_authorized_user
 from app.config import Config
 from app.database import Database
-from app.export import build_export
+from app.export import (
+    build_export_parts,
+    cleanup_export_parts,
+    part_caption,
+    part_filename,
+)
 from app.utils import esc
 
 logger = logging.getLogger(__name__)
@@ -217,7 +221,13 @@ async def _do_export(
 
         budget = config.export_media_mb * 1024 * 1024
         try:
-            path, stats = await build_export(bot, messages, budget)
+            parts, stats = await build_export_parts(
+                bot,
+                messages,
+                budget,
+                max_parts=config.export_max_parts,
+                max_file_bytes=config.export_part_file_bytes(),
+            )
         except Exception as exc:
             logger.exception("Ошибка формирования экспорта для %s", owner_id)
             await reply_target.answer(
@@ -228,31 +238,32 @@ async def _do_export(
             return
 
         stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
-        caption = (
+        base_caption = (
             f"📦 Экспорт: {len(messages)} сообщений, встроено медиа: {stats.embedded}.\n"
             "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
         )
-        if stats.notes:
-            caption += "\n\n⚠️ " + " ".join(stats.notes)
 
-        # Отправляем файл. Очистку делаем ТОЛЬКО после успешной доставки —
+        # Отправляем все части. Очистку делаем ТОЛЬКО после успешной доставки —
         # иначе данные пропали бы, не дойдя до владельца.
+        total_parts = len(parts)
         try:
-            document = FSInputFile(path, filename=f"perepiska_{stamp}.html")
-            await reply_target.answer_document(document, caption=caption[:1024])
+            for idx, part in enumerate(parts, start=1):
+                document = FSInputFile(
+                    part.path,
+                    filename=part_filename("perepiska", stamp, idx, total_parts),
+                )
+                caption = part_caption(base_caption, part, idx, total_parts, stats)
+                await reply_target.answer_document(document, caption=caption)
         except Exception as exc:
             await reply_target.answer(
-                "❌ Не удалось отправить экспорт (вероятно, файл больше 50 МБ). "
+                "❌ Не удалось отправить экспорт (вероятно, файл больше лимита Telegram). "
                 "Данные НЕ удалены. Уменьшите EXPORT_MEDIA_MB в .env или экспортируйте "
                 f"меньше переписки.\n<code>{esc(str(exc)[:200])}</code>",
                 reply_markup=kb.main_menu(),
             )
             return
         finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            cleanup_export_parts(parts)
 
         if purge or config.purge_after_export:
             if stats.truncated_msgs:
