@@ -1,11 +1,16 @@
 """Конфигурация бота. Значения берутся из переменных окружения (.env)."""
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
+from app.utils import parse_bool
+
+logger = logging.getLogger(__name__)
 load_dotenv()
 
 
@@ -57,49 +62,65 @@ class Config:
         return mb * 1024 * 1024
 
 
-def _get_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on", "да"}
+_RELOADABLE_ENV_NAMES = frozenset({
+    "OWNER_ID",
+    "NOTIFY_OWN_DELETIONS",
+    "ARCHIVE_CHAT_ID",
+    "EXPORT_MEDIA_MB",
+    "EXPORT_MAX_PARTS",
+    "PURGE_AFTER_EXPORT",
+    "AUTO_EXPORT_MB",
+    "AUTO_EXPORT_CHECK_SEC",
+    "BULK_DELETE_THRESHOLD",
+    "GROUP_NOTIFY_EDITS",
+})
 
 
-def load_config() -> Config:
-    token = os.getenv("BOT_TOKEN", "").strip()
+def load_config(env: Mapping[str, str | None] | None = None) -> Config:
+    src = os.environ if env is None else env
+
+    def _get(name: str, default: str = "") -> str:
+        val = src.get(name)
+        return val if val is not None else default
+
+    def _get_opt_int(name: str) -> int | None:
+        raw = _get(name).strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning("Некорректное число в %s=%r — игнорирую.", name, raw)
+            return None
+
+    def _get_int(name: str, default: int) -> int:
+        try:
+            return int(_get(name, str(default)).strip() or default)
+        except ValueError:
+            return default
+
+    token = _get("BOT_TOKEN").strip()
     if not token:
         raise RuntimeError(
             "BOT_TOKEN не задан. Создайте бота у @BotFather и укажите токен в .env "
             "(смотрите .env.example)."
         )
 
-    owner_raw = os.getenv("OWNER_ID", "").strip()
-    owner_id = int(owner_raw) if owner_raw else None
+    owner_id = _get_opt_int("OWNER_ID")
+    archive_chat_id = _get_opt_int("ARCHIVE_CHAT_ID")
+    telegram_api_url = _get("TELEGRAM_API_URL").strip() or None
+    telegram_api_local = parse_bool(_get("TELEGRAM_API_LOCAL"), True)
 
-    archive_raw = os.getenv("ARCHIVE_CHAT_ID", "").strip()
-    archive_chat_id = int(archive_raw) if archive_raw else None
-
-    telegram_api_url = os.getenv("TELEGRAM_API_URL", "").strip() or None
-    telegram_api_local = _get_bool("TELEGRAM_API_LOCAL", True)
-
-    try:
-        export_media_mb = int(os.getenv("EXPORT_MEDIA_MB", "35").strip() or "35")
-    except ValueError:
-        export_media_mb = 35
+    export_media_mb = _get_int("EXPORT_MEDIA_MB", 35)
     # На стандартном Telegram API один файл ограничен 50 МБ, поэтому в один HTML
     # помещается до ~35 МБ «сырых» медиа (с учётом base64 ≈47–48 МБ).
     # С локальным Bot API сервером порог одной части можно поднимать выше.
     part_media_cap = 500 if telegram_api_url else 35
     export_media_mb = max(0, min(export_media_mb, part_media_cap))
 
-    def _get_int(name: str, default: int) -> int:
-        try:
-            return int(os.getenv(name, str(default)).strip() or default)
-        except ValueError:
-            return default
-
     export_max_parts = max(1, min(_get_int("EXPORT_MAX_PARTS", 20), 100))
 
-    raw_group_notify = os.getenv("GROUP_NOTIFY_EDITS", "off").strip().lower()
+    raw_group_notify = _get("GROUP_NOTIFY_EDITS", "off").strip().lower()
     if raw_group_notify in {"1", "true", "yes", "on", "да", "group", "chat"}:
         group_notify_edits = "group"
     elif raw_group_notify in {"dm", "private", "subscribers", "лс"}:
@@ -110,23 +131,23 @@ def load_config() -> Config:
     return Config(
         bot_token=token,
         owner_id=owner_id,
-        db_path=os.getenv("DB_PATH", "messages.db").strip() or "messages.db",
-        notify_own_deletions=_get_bool("NOTIFY_OWN_DELETIONS", True),
+        db_path=_get("DB_PATH", "messages.db").strip() or "messages.db",
+        notify_own_deletions=parse_bool(_get("NOTIFY_OWN_DELETIONS"), True),
         archive_chat_id=archive_chat_id,
         export_media_mb=export_media_mb,
         export_max_parts=export_max_parts,
-        purge_after_export=_get_bool("PURGE_AFTER_EXPORT", False),
+        purge_after_export=parse_bool(_get("PURGE_AFTER_EXPORT"), False),
         auto_export_mb=max(0, _get_int("AUTO_EXPORT_MB", 0)),
         auto_export_check_sec=max(30, _get_int("AUTO_EXPORT_CHECK_SEC", 300)),
         bulk_delete_threshold=max(2, _get_int("BULK_DELETE_THRESHOLD", 5)),
         group_notify_edits=group_notify_edits,
         telegram_api_url=telegram_api_url,
         telegram_api_local=telegram_api_local,
-        platesh_url=os.getenv("PLATESH_URL", "").strip() or None,
+        platesh_url=_get("PLATESH_URL").strip() or None,
         platesh_products=tuple(
-            p.strip() for p in os.getenv("PLATESH_PRODUCTS", "").split(",") if p.strip()
+            p.strip() for p in _get("PLATESH_PRODUCTS").split(",") if p.strip()
         ),
-        paysupport_text=os.getenv("PAYSUPPORT_TEXT", "").strip()
+        paysupport_text=_get("PAYSUPPORT_TEXT").strip()
         or "По вопросам оплаты и возвратов напишите владельцу бота.",
     )
 
@@ -152,13 +173,19 @@ _RELOADABLE = (
 def reload_into(config: Config, dotenv_path: str | None = None) -> list[str]:
     """Перечитывает .env и обновляет «горячие» поля config на месте.
 
-    Возвращает список изменившихся полей в виде ["name=value", ...].
-    Токен и путь к БД не трогаются. Если .env временно некорректен
-    (напр. нет токена) — пробрасывает исключение, вызывающий его гасит.
-    dotenv_path — явный путь к .env (по умолчанию авто-поиск, как при старте).
+    Не затирает не-reloadable поля в os.environ и корректно сбрасывает
+    закомментированные/удалённые из .env настройки обратно к значениям по умолчанию.
     """
-    load_dotenv(dotenv_path=dotenv_path, override=True)
-    fresh = load_config()
+    path = dotenv_path or find_dotenv(usecwd=True)
+    merged: dict[str, str | None] = dict(os.environ)
+    if path and os.path.isfile(path):
+        for k in _RELOADABLE_ENV_NAMES:
+            merged.pop(k, None)
+        for k, v in dotenv_values(path).items():
+            if k in _RELOADABLE_ENV_NAMES or k == "BOT_TOKEN" or k == "TELEGRAM_API_URL":
+                merged[k] = v
+
+    fresh = load_config(env=merged)
     changed: list[str] = []
     for name in _RELOADABLE:
         new_value = getattr(fresh, name)

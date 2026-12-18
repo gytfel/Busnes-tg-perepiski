@@ -23,7 +23,21 @@ ADMIN_MEMBER_STATUSES = {"creator", "administrator"}
 
 _GROUP_ALLOW_TTL = 120.0
 _GROUP_DENY_TTL = 10.0
+_GROUP_CACHE_LIMIT = 5000
 _group_cache: dict[int, tuple[bool, int | None, float]] = {}
+
+
+def _cache_group_result(
+    chat_id: int, allowed: bool, sponsor: int | None, expires_at: float
+) -> None:
+    if len(_group_cache) >= _GROUP_CACHE_LIMIT:
+        now = time.monotonic()
+        for cid, entry in list(_group_cache.items()):
+            if entry[2] <= now:
+                del _group_cache[cid]
+        if len(_group_cache) >= _GROUP_CACHE_LIMIT:
+            _group_cache.clear()
+    _group_cache[chat_id] = (allowed, sponsor, expires_at)
 
 
 def invalidate_group_cache(chat_id: int | None = None) -> None:
@@ -152,15 +166,15 @@ async def check_group_access(
         owner = config.owner_id or await db.get_bound_owner()
         if owner is not None:
             if await is_chat_member(bot, chat_id, owner):
-                _group_cache[chat_id] = (True, owner, now + _GROUP_ALLOW_TTL)
+                _cache_group_result(chat_id, True, owner, now + _GROUP_ALLOW_TTL)
                 return True, owner, False
-            _group_cache[chat_id] = (False, None, now + _GROUP_DENY_TTL)
+            _cache_group_result(chat_id, False, None, now + _GROUP_DENY_TTL)
             return False, None, False
         candidate = actor_id or (group_row.sponsor_id if group_row else None)
         if candidate and await is_chat_member(bot, chat_id, candidate):
-            _group_cache[chat_id] = (True, candidate, now + _GROUP_ALLOW_TTL)
+            _cache_group_result(chat_id, True, candidate, now + _GROUP_ALLOW_TTL)
             return True, candidate, False
-        _group_cache[chat_id] = (False, None, now + _GROUP_DENY_TTL)
+        _cache_group_result(chat_id, False, None, now + _GROUP_DENY_TTL)
         return False, None, False
 
     seen: set[int] = set()
@@ -193,7 +207,7 @@ async def check_group_access(
         ]
     )
     if sponsor is not None:
-        _group_cache[chat_id] = (True, sponsor, now + _GROUP_ALLOW_TTL)
+        _cache_group_result(chat_id, True, sponsor, now + _GROUP_ALLOW_TTL)
         return True, sponsor, False
 
     # 2. Администраторы группы (Telegram уже подтвердил их членство в чате).
@@ -209,22 +223,22 @@ async def check_group_access(
             admin_ids.append(user.id)
     sponsor = await _check_candidates(admin_ids)
     if sponsor is not None:
-        _group_cache[chat_id] = (True, sponsor, now + _GROUP_ALLOW_TTL)
+        _cache_group_result(chat_id, True, sponsor, now + _GROUP_ALLOW_TTL)
         return True, sponsor, False
 
     # 3. Известные участники группы и все известные пользователи бота.
     sponsor = await _check_candidates(list(await db.group_candidates(chat_id)))
     if sponsor is not None:
-        _group_cache[chat_id] = (True, sponsor, now + _GROUP_ALLOW_TTL)
+        _cache_group_result(chat_id, True, sponsor, now + _GROUP_ALLOW_TTL)
         return True, sponsor, False
 
     if saw_outage:
         if group_row and group_row.is_active:
-            _group_cache[chat_id] = (True, group_row.sponsor_id, now + 30.0)
+            _cache_group_result(chat_id, True, group_row.sponsor_id, now + 30.0)
             return True, group_row.sponsor_id, True
         return False, None, True
 
-    _group_cache[chat_id] = (False, None, now + _GROUP_DENY_TTL)
+    _cache_group_result(chat_id, False, None, now + _GROUP_DENY_TTL)
     return False, None, False
 
 

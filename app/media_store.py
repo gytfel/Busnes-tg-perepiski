@@ -19,7 +19,7 @@ import re
 from aiogram import Bot
 from aiogram.types import FSInputFile
 
-from app.utils import NO_CAPTION, SENDERS
+from app.utils import parse_bool
 
 logger = logging.getLogger(__name__)
 _SAFE_EXT_RE = re.compile(r"^\.[a-zA-Z0-9]{1,12}$")
@@ -29,9 +29,27 @@ def media_dir() -> str:
     return os.getenv("MEDIA_DIR", "").strip() or "media"
 
 
+def media_dir_size_bytes() -> int:
+    """Суммарный размер локальных копий медиа в MEDIA_DIR (в байтах)."""
+    folder = media_dir()
+    if not os.path.isdir(folder):
+        return 0
+    total = 0
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
 def forward_media_now() -> bool:
-    raw = os.getenv("FORWARD_MEDIA_NOW", "true").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return parse_bool(os.getenv("FORWARD_MEDIA_NOW"), True)
 
 
 def _conn_prefix(connection_id: str) -> str:
@@ -132,18 +150,3 @@ def remove_media_files(paths: list[str]) -> int:
         except (OSError, ValueError):
             pass
     return removed
-
-
-async def send_saved_media(
-    bot: Bot, chat_id: int, media_type: str, path: str, caption: str | None
-) -> bool:
-    """Отправляет сохранённый файл с диска. Возвращает True при успехе."""
-    method_name = SENDERS.get(media_type)
-    if method_name is None or not os.path.exists(path):
-        return False
-    sender = getattr(bot, method_name)
-    if media_type in NO_CAPTION:
-        await sender(chat_id, FSInputFile(path))
-    else:
-        await sender(chat_id, FSInputFile(path), caption=(caption or None) and caption[:1024])
-    return True
