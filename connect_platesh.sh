@@ -15,8 +15,8 @@ ENV_FILE="$PROJECT_DIR/.env"
 PLATESH_DIR="${PLATESH_DIR:-/opt/platesh}"
 PLATESH_INSTALL="curl -fsSL https://raw.githubusercontent.com/gytfel/Platesh/refs/heads/claude/beautiful-johnson-i6jquz/install.sh | bash"
 
-say() { printf '\n\033[1;32m==>\033[0m %s\n' "$1"; }
-err() { printf '\n\033[1;31mОшибка:\033[0m %s\n' "$1" >&2; exit 1; }
+say() { printf '\n\03[1;32m==>\033[0m %s\n' "$1"; }
+err() { printf '\n\03[1;31mОшибка:\033[0m %s\n' "$1" >&2; exit 1; }
 
 [ -f "$ENV_FILE" ] || err "нет $ENV_FILE — сначала установи бота: sudo bash install.sh"
 if [ ! -f "$PLATESH_DIR/config.yaml" ] || [ ! -x "$PLATESH_DIR/.venv/bin/python" ]; then
@@ -26,7 +26,7 @@ if [ ! -f "$PLATESH_DIR/config.yaml" ] || [ ! -x "$PLATESH_DIR/.venv/bin/python"
 Потом запусти этот скрипт ещё раз."
 fi
 
-BOT_TOKEN="$(grep -m1 '^BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- | tr -d "\r\"' ")"
+BOT_TOKEN="$(grep -m1 '^BOT_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d "\r\"' " || true)"
 [ -n "$BOT_TOKEN" ] || err "в $ENV_FILE нет BOT_TOKEN"
 
 say "Ищу этого бота в настройках Platesh…"
@@ -41,6 +41,8 @@ if ! PLATESH_LINES="$(cd "$PLATESH_DIR" && PLATESH_BOT_TOKEN="$BOT_TOKEN" .venv/
     fi
     err "$REASON"
 fi
+# Фильтруем только безопасные строки PLATESH_*, чтобы посторонние переменные не попали в .env.
+PLATESH_LINES="$(printf '%s\n' "$PLATESH_LINES" | grep -E '^PLATESH_[A-Z0-9_]+=' || true)"
 printf '%s\n' "$PLATESH_LINES" | grep -q '^PLATESH_URL=.' \
     || err "Platesh выдал непонятный ответ вместо настроек — обнови его: $PLATESH_INSTALL"
 NAME="$(printf '%s\n' "$PLATESH_LINES" | sed -n 's/^PLATESH_BOT=//p')"
@@ -49,7 +51,13 @@ say "Нашёл: бот «$NAME» в Platesh, без оплаты пользую
 
 say "Записываю настройки в .env бота (старый сохранён как .env.bak)…"
 OWNER="$(stat -c '%U:%G' "$ENV_FILE")"
-cp -p "$ENV_FILE" "$ENV_FILE.bak"
+chmod 600 "$ENV_FILE"
+(
+    umask 077
+    cp -p "$ENV_FILE" "$ENV_FILE.bak"
+)
+chmod 600 "$ENV_FILE.bak"
+chown "$OWNER" "$ENV_FILE.bak"
 # Строки из одних цифр оставила прошлая версия этого скрипта (высота окна терминала вместо настроек).
 sed -i -E '/^PLATESH_/d; /^[0-9]+\r?$/d' "$ENV_FILE"
 # Файл мог заканчиваться без перевода строки — тогда новая строка склеилась бы с последней.
@@ -85,7 +93,9 @@ REINSTALL="cd $PROJECT_DIR && sudo bash install.sh && sudo bash connect_platesh.
     || err "служба $SERVICE_NAME не установлена. Установи её:
     $REINSTALL"
 UNIT_DIR="$(systemctl show -p WorkingDirectory --value "$SERVICE_NAME" 2>/dev/null || true)"
-UNIT_ENV="$(systemctl show -p EnvironmentFiles --value "$SERVICE_NAME" 2>/dev/null | awk '{print $1}' || true)"
+UNIT_ENV_RAW="$(systemctl show -p EnvironmentFiles --value "$SERVICE_NAME" 2>/dev/null || true)"
+UNIT_ENV="${UNIT_ENV_RAW%% (ignore_errors=*}"
+UNIT_ENV="${UNIT_ENV#-}"
 if [ "$(readlink -f "${UNIT_DIR:-/nonexistent}")" != "$(readlink -f "$PROJECT_DIR")" ] \
     || [ "$(readlink -f "${UNIT_ENV:-/nonexistent}")" != "$(readlink -f "$ENV_FILE")" ]; then
     err "служба $SERVICE_NAME запускает другую копию бота:

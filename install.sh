@@ -12,8 +12,15 @@ VENV_DIR="$PROJECT_DIR/.venv"
 ENV_FILE="$PROJECT_DIR/.env"
 PY="$VENV_DIR/bin/python"
 
-# Пользователь, от имени которого будет работать сервис.
-RUN_USER="${SUDO_USER:-$(id -un)}"
+# Пользователь, от имени которого будет работать сервис (не root).
+if [ -n "${BOT_USER:-}" ]; then
+    RUN_USER="$BOT_USER"
+elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    RUN_USER="$SUDO_USER"
+else
+    RUN_USER="archiver"
+fi
+id -u "$RUN_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER"
 
 say() { printf '\n\033[1;32m==>\033[0m %s\n' "$1"; }
 err() { printf '\n\033[1;31mОшибка:\033[0m %s\n' "$1" >&2; exit 1; }
@@ -42,23 +49,42 @@ fi
 if [ ! -f "$ENV_FILE" ]; then
     say "Настройка .env"
     read -r -p "Введите BOT_TOKEN (от @BotFather): " BOT_TOKEN
-    [ -n "$BOT_TOKEN" ] || err "BOT_TOKEN не может быть пустым."
+    [[ "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || err "Неверный формат BOT_TOKEN (ожидается ЧИСЛО:КЛЮЧ от @BotFather)."
     read -r -p "ARCHIVE_CHAT_ID (ID архив-канала, Enter чтобы пропустить): " ARCHIVE_CHAT_ID
+    if [ -n "$ARCHIVE_CHAT_ID" ] && ! [[ "$ARCHIVE_CHAT_ID" =~ ^-?[0-9]+$ ]]; then
+        err "ARCHIVE_CHAT_ID должен быть числом (например -1001234567890)."
+    fi
 
-    {
-        echo "BOT_TOKEN=$BOT_TOKEN"
-        echo "DB_PATH=$PROJECT_DIR/messages.db"
-        echo "NOTIFY_OWN_DELETIONS=true"
-        [ -n "$ARCHIVE_CHAT_ID" ] && echo "ARCHIVE_CHAT_ID=$ARCHIVE_CHAT_ID"
-    } > "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-    chown "$RUN_USER":"$RUN_USER" "$ENV_FILE"
+    (
+        umask 077
+        {
+            echo "BOT_TOKEN=$BOT_TOKEN"
+            echo "DB_PATH=$PROJECT_DIR/messages.db"
+            echo "NOTIFY_OWN_DELETIONS=true"
+            [ -n "$ARCHIVE_CHAT_ID" ] && echo "ARCHIVE_CHAT_ID=$ARCHIVE_CHAT_ID"
+        } > "$ENV_FILE"
+    )
 else
     say ".env уже существует — оставляю без изменений."
 fi
 
-# Права на каталог, чтобы сервис мог писать базу.
-chown -R "$RUN_USER":"$RUN_USER" "$PROJECT_DIR"
+chmod 600 "$ENV_FILE"
+chown "$RUN_USER:$RUN_USER" "$ENV_FILE"
+
+# Код и .venv доступны сервису только для чтения (владелец root, чтобы git pull под root работал без ошибок).
+# Сам каталог проекта имеет групповую запись для временных файлов SQLite (-journal / VACUUM).
+chown root:"$RUN_USER" "$PROJECT_DIR"
+chmod 775 "$PROJECT_DIR"
+chmod -R go-w "$PROJECT_DIR/app" "$VENV_DIR" 2>/dev/null || true
+chgrp -R "$RUN_USER" "$PROJECT_DIR/app" "$VENV_DIR"
+mkdir -p "$PROJECT_DIR/media"
+chmod 700 "$PROJECT_DIR/media"
+chown -R "$RUN_USER:$RUN_USER" "$PROJECT_DIR/media"
+for db_file in "$PROJECT_DIR"/messages.db*; do
+    [ -e "$db_file" ] || continue
+    chmod 600 "$db_file"
+    chown "$RUN_USER:$RUN_USER" "$db_file"
+done
 
 # --- 4. systemd-сервис ------------------------------------------------------
 say "Создаю systemd-сервис /etc/systemd/system/$SERVICE_NAME.service"
@@ -71,11 +97,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=$RUN_USER
+Group=$RUN_USER
 WorkingDirectory=$PROJECT_DIR
 EnvironmentFile=$ENV_FILE
 ExecStart=$PY -m app.bot
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target

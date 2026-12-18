@@ -10,8 +10,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-# База данных хранится в /data (смонтируйте том, чтобы не терять сообщения).
-ENV DB_PATH=/data/messages.db
+# Непривилегированный пользователь и единый каталог данных /data.
+RUN groupadd --system bot && useradd --system --gid bot --home /app bot \
+    && mkdir -p /data/media && chown -R bot:bot /app /data
+
+ENV DB_PATH=/data/messages.db \
+    MEDIA_DIR=/data/media
 VOLUME ["/data"]
+
+USER bot
 
 CMD ["python", "-m", "app.bot"]
