@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.types import FSInputFile
 
+from app.auth import is_authorized_user, notification_targets
 from app.config import Config
 from app.database import Database
 from app.export import build_export
@@ -68,6 +69,8 @@ async def run_maintenance(bot: Bot, db: Database, config: Config) -> None:
 async def _auto_export_all(bot: Bot, db: Database, config: Config) -> bool:
     freed_any = False
     for owner_id in await db.distinct_owners():
+        if not await is_authorized_user(owner_id, db, config):
+            continue
         try:
             if await _auto_export_owner(bot, db, config, owner_id):
                 freed_any = True
@@ -92,13 +95,12 @@ async def _auto_export_owner(
     if not messages:
         return False
 
+    exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
     budget = config.export_media_mb * 1024 * 1024
     path, stats = await build_export(bot, messages, budget)
     stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
 
-    targets = [owner_id]
-    if config.archive_chat_id and config.archive_chat_id != owner_id:
-        targets.append(config.archive_chat_id)
+    targets = notification_targets(owner_id, config)
 
     caption = (
         "🗄 <b>Авто-выгрузка</b>: база подошла к лимиту.\n"
@@ -133,7 +135,7 @@ async def _auto_export_owner(
                       "файл. База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
         return False
 
-    count, freed = await db.clear_messages(owner_id)
+    count, freed = await db.clear_messages(owner_id, keys=exported_keys)
     await _notify(bot, owner_id,
                   f"🧹 Авто-очистка: выгрузка отправлена, удалено {count} сообщений, "
                   f"освобождено ~{_human(freed)}. Подключение сохранено, "

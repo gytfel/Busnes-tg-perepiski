@@ -6,22 +6,67 @@
 """
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from typing import Any
 
-from aiogram import Bot, F, Router
+from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import FSInputFile, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message, TelegramObject
 
 from app import keyboards as kb
+from app.auth import is_authorized_user
 from app.config import Config
 from app.database import Database
 from app.export import build_export
 from app.utils import esc
 
+logger = logging.getLogger(__name__)
 router = Router(name="commands")
+router.message.filter(F.chat.type == "private")
+router.callback_query.filter(F.message.chat.type == "private")
+
+_active_exports: set[int] = set()
+
+
+class _AccessMiddleware(BaseMiddleware):
+    """Ограничивает личные команды владельцем и блокирует команды вне лички."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if isinstance(event, Message):
+            chat, user = event.chat, event.from_user
+        elif isinstance(event, CallbackQuery):
+            chat = event.message.chat if event.message else None
+            user = event.from_user
+        else:
+            return await handler(event, data)
+
+        if chat is None or chat.type != "private" or user is None:
+            return None
+
+        db: Database = data["db"]
+        config: Config = data["config"]
+        if not await is_authorized_user(user.id, db, config, allow_unbound=True):
+            if isinstance(event, CallbackQuery):
+                await event.answer("⛔️ Доступ запрещён.", show_alert=True)
+            else:
+                await event.answer("⛔️ Доступ запрещён. Бот работает только для владельца.")
+            return None
+
+        return await handler(event, data)
+
+
+router.message.outer_middleware(_AccessMiddleware())
+router.callback_query.outer_middleware(_AccessMiddleware())
 
 START_TEXT = (
     "👋 <b>Привет!</b> Это бот-архиватор переписки для вашего Telegram Business.\n\n"
@@ -86,7 +131,7 @@ async def _show_status(message: Message, db: Database) -> None:
     for conn in connections:
         state = "🟢 активно" if conn["is_enabled"] else "🔴 отключено"
         reply = "да" if conn["can_reply"] else "нет"
-        lines.append(f"• Подключение <code>{conn['connection_id']}</code>: {state}")
+        lines.append(f"• Подключение <code>{esc(str(conn['connection_id']))}</code>: {state}")
         lines.append(f"  право отвечать от вашего имени: {reply}")
     lines.append("")
     lines.append(f"💾 Сохранено сообщений: <b>{total}</b>")
@@ -121,65 +166,117 @@ async def _do_search(message: Message, db: Database, query: str) -> None:
     await message.answer("\n".join(lines)[:4096], reply_markup=kb.main_menu())
 
 
-async def _do_export(
-    message: Message, db: Database, bot: Bot, config: Config, purge: bool = False
-) -> None:
+async def _request_export_clear(message: Message, db: Database) -> None:
     if message.from_user is None:
         return
-    uid = message.from_user.id
-    messages = await db.all_messages(uid)
-    if not messages:
+    total = await db.count_messages(message.from_user.id)
+    if total == 0:
         await message.answer(
             "Пока нечего экспортировать — сохранённых сообщений нет.",
             reply_markup=kb.main_menu(),
         )
         return
-
     await message.answer(
-        "⏳ Готовлю экспорт и скачиваю медиа — это может занять время…"
+        "⚠️ <b>Подтверждение экспорта и очистки</b>\n\n"
+        f"После отправки файла все ваши сохранённые сообщения (<b>{total}</b>), "
+        "локальные копии вложений и запись о подключении будут удалены с сервера.\n\n"
+        "Продолжить?",
+        reply_markup=kb.confirm_export_clear_menu(),
     )
 
-    budget = config.export_media_mb * 1024 * 1024
-    path, stats = await build_export(bot, messages, budget)
-    stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
 
-    caption = (
-        f"📦 Экспорт: {len(messages)} сообщений, встроено медиа: {stats.embedded}.\n"
-        "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
-    )
-    if stats.notes:
-        caption += "\n\n⚠️ " + " ".join(stats.notes)
-
-    # Отправляем файл. Очистку делаем ТОЛЬКО после успешной доставки —
-    # иначе данные пропали бы, не дойдя до владельца.
-    try:
-        document = FSInputFile(path, filename=f"perepiska_{stamp}.html")
-        await message.answer_document(document, caption=caption[:1024])
-    except Exception as exc:
-        await message.answer(
-            "❌ Не удалось отправить экспорт (вероятно, файл больше 50 МБ). "
-            "Данные НЕ удалены. Уменьшите EXPORT_MEDIA_MB в .env или экспортируйте "
-            f"меньше переписки.\n<code>{esc(str(exc))[:200]}</code>",
+async def _do_export(
+    reply_target: Message,
+    db: Database,
+    bot: Bot,
+    config: Config,
+    owner_id: int,
+    purge: bool = False,
+) -> None:
+    if owner_id in _active_exports:
+        await reply_target.answer(
+            "⏳ Экспорт уже готовится — дождитесь завершения.",
             reply_markup=kb.main_menu(),
         )
         return
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
 
-    if purge or config.purge_after_export:
-        msg_count, conn_count, freed = await db.wipe_all()
-        conn_note = " и запись о подключении" if conn_count else ""
-        await message.answer(
-            f"🧹 <b>Сервер полностью очищен.</b>\n"
-            f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{_human_size(freed)}.\n\n"
-            "ℹ️ Медиафайлы на сервере не хранятся (только в Telegram) — лишнего не осталось.\n"
-            "Бот сам восстановит подключение при следующем событии, переписка "
-            "продолжит сохраняться.",
-            reply_markup=kb.main_menu(),
+    _active_exports.add(owner_id)
+    try:
+        messages = await db.all_messages(owner_id)
+        if not messages:
+            await reply_target.answer(
+                "Пока нечего экспортировать — сохранённых сообщений нет.",
+                reply_markup=kb.main_menu(),
+            )
+            return
+
+        exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
+        await reply_target.answer(
+            "⏳ Готовлю экспорт и скачиваю медиа — это может занять время…"
         )
+
+        budget = config.export_media_mb * 1024 * 1024
+        try:
+            path, stats = await build_export(bot, messages, budget)
+        except Exception as exc:
+            logger.exception("Ошибка формирования экспорта для %s", owner_id)
+            await reply_target.answer(
+                "❌ Не удалось сформировать экспорт. Данные НЕ удалены.\n"
+                f"<code>{esc(str(exc)[:200])}</code>",
+                reply_markup=kb.main_menu(),
+            )
+            return
+
+        stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
+        caption = (
+            f"📦 Экспорт: {len(messages)} сообщений, встроено медиа: {stats.embedded}.\n"
+            "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
+        )
+        if stats.notes:
+            caption += "\n\n⚠️ " + " ".join(stats.notes)
+
+        # Отправляем файл. Очистку делаем ТОЛЬКО после успешной доставки —
+        # иначе данные пропали бы, не дойдя до владельца.
+        try:
+            document = FSInputFile(path, filename=f"perepiska_{stamp}.html")
+            await reply_target.answer_document(document, caption=caption[:1024])
+        except Exception as exc:
+            await reply_target.answer(
+                "❌ Не удалось отправить экспорт (вероятно, файл больше 50 МБ). "
+                "Данные НЕ удалены. Уменьшите EXPORT_MEDIA_MB в .env или экспортируйте "
+                f"меньше переписки.\n<code>{esc(str(exc)[:200])}</code>",
+                reply_markup=kb.main_menu(),
+            )
+            return
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+        if purge or config.purge_after_export:
+            if stats.truncated_msgs:
+                await reply_target.answer(
+                    "⚠️ <b>Экспорт получился неполным</b> (часть сообщений не влезла в лимит файла).\n"
+                    "Данные НЕ удалены, чтобы вы ничего не потеряли.",
+                    reply_markup=kb.main_menu(),
+                )
+                return
+
+            msg_count, conn_count, freed = await db.purge_owner_messages(
+                owner_id, keys=exported_keys, drop_empty_connections=True
+            )
+            conn_note = " и запись о подключении" if conn_count else ""
+            await reply_target.answer(
+                f"🧹 <b>Ваши данные очищены.</b>\n"
+                f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{_human_size(freed)}.\n\n"
+                "Локальные копии вложений из этого экспорта также удалены с сервера.\n"
+                "Бот сам восстановит подключение при следующем событии, переписка "
+                "продолжит сохраняться.",
+                reply_markup=kb.main_menu(),
+            )
+    finally:
+        _active_exports.discard(owner_id)
 
 
 # --- Слэш-команды ----------------------------------------------------------
@@ -190,36 +287,45 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
+async def cmd_help(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await message.answer(HELP_TEXT, reply_markup=kb.main_menu())
 
 
 @router.message(Command("paysupport"))
-async def cmd_paysupport(message: Message, config: Config) -> None:
-    await message.answer(config.paysupport_text)
+async def cmd_paysupport(message: Message, config: Config, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(esc(config.paysupport_text))
 
 
 @router.message(Command("status"))
-async def cmd_status(message: Message, db: Database) -> None:
+async def cmd_status(message: Message, db: Database, state: FSMContext) -> None:
+    await state.clear()
     await _show_status(message, db)
 
 
 @router.message(Command("export"))
-async def cmd_export(message: Message, db: Database, bot: Bot, config: Config) -> None:
-    await _do_export(message, db, bot, config)
+async def cmd_export(
+    message: Message, db: Database, bot: Bot, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    if message.from_user is not None:
+        await _do_export(message, db, bot, config, owner_id=message.from_user.id)
 
 
 @router.message(Command("export_clear"))
 async def cmd_export_clear(
-    message: Message, db: Database, bot: Bot, config: Config
+    message: Message, db: Database, state: FSMContext
 ) -> None:
-    await _do_export(message, db, bot, config, purge=True)
+    await state.clear()
+    await _request_export_clear(message, db)
 
 
 @router.message(Command("search"))
 async def cmd_search(
     message: Message, command: CommandObject, db: Database, state: FSMContext
 ) -> None:
+    await state.clear()
     query = (command.args or "").strip()
     if not query:
         await state.set_state(SearchStates.waiting_query)
@@ -242,15 +348,46 @@ async def btn_export(
     message: Message, db: Database, state: FSMContext, bot: Bot, config: Config
 ) -> None:
     await state.clear()
-    await _do_export(message, db, bot, config)
+    if message.from_user is not None:
+        await _do_export(message, db, bot, config, owner_id=message.from_user.id)
 
 
 @router.message(F.text == kb.BTN_EXPORT_CLEAR)
 async def btn_export_clear(
-    message: Message, db: Database, state: FSMContext, bot: Bot, config: Config
+    message: Message, db: Database, state: FSMContext
 ) -> None:
     await state.clear()
-    await _do_export(message, db, bot, config, purge=True)
+    await _request_export_clear(message, db)
+
+
+@router.callback_query(F.data == kb.CB_CONFIRM_EXPORT_CLEAR)
+async def cb_confirm_export_clear(
+    callback: CallbackQuery, db: Database, bot: Bot, config: Config
+) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _do_export(
+        callback.message, db, bot, config, owner_id=callback.from_user.id, purge=True
+    )
+
+
+@router.callback_query(F.data == kb.CB_CANCEL_EXPORT_CLEAR)
+async def cb_cancel_export_clear(callback: CallbackQuery) -> None:
+    await callback.answer("Отменено.")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text("Очистка отменена.")
+        except Exception:
+            pass
 
 
 @router.message(F.text == kb.BTN_HELP)

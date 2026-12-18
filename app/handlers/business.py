@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from aiogram import Bot, Router
 from aiogram.types import BusinessConnection, BusinessMessagesDeleted, FSInputFile, Message
 
+from app.auth import is_authorized_user, notification_targets
 from app.config import Config
 from app.database import Database, StoredMessage
 from app.export import build_export
@@ -60,14 +61,6 @@ def _resolve_can_reply(conn: BusinessConnection) -> bool:
     return bool(getattr(conn, "can_reply", False))
 
 
-def _targets(owner_id: int, config: Config) -> list[int]:
-    """Куда слать уведомления: владельцу и, если задан, в архивный канал."""
-    targets = [owner_id]
-    if config.archive_chat_id and config.archive_chat_id != owner_id:
-        targets.append(config.archive_chat_id)
-    return targets
-
-
 def _fmt_date(ts: int) -> str:
     try:
         return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
@@ -77,9 +70,15 @@ def _fmt_date(ts: int) -> str:
 
 @router.business_connection()
 async def on_business_connection(
-    conn: BusinessConnection, bot: Bot, db: Database
+    conn: BusinessConnection, bot: Bot, db: Database, config: Config
 ) -> None:
     """Пользователь подключил/обновил/отключил бота в настройках Business."""
+    if not await is_authorized_user(conn.user.id, db, config, allow_unbound=True):
+        logger.warning(
+            "Отклонено неавторизованное подключение Business от user_id=%s", conn.user.id
+        )
+        return
+
     can_reply = _resolve_can_reply(conn)
     user_chat_id = getattr(conn, "user_chat_id", None) or conn.user.id
 
@@ -174,14 +173,17 @@ def _forward_origin(message: Message) -> str | None:
 async def _store(
     message: Message, db: Database, bot: Bot, connection_id: str | None = None
 ) -> StoredMessage:
+    conn_id = connection_id or message.business_connection_id or ""
     media_type, file_id = extract_media(message)
     chat = message.chat
     # Скачиваем медиа сразу: одноразовые вложения потом не откроются.
     media_path = None
     if media_type and file_id:
-        media_path = await save_media_copy(bot, chat.id, message.message_id, media_type, file_id)
+        media_path = await save_media_copy(
+            bot, chat.id, message.message_id, media_type, file_id, connection_id=conn_id
+        )
     stored = StoredMessage(
-        connection_id=connection_id or message.business_connection_id or "",
+        connection_id=conn_id,
         chat_id=chat.id,
         message_id=message.message_id,
         from_id=message.from_user.id if message.from_user else None,
@@ -209,16 +211,31 @@ def _is_outgoing(message: Message) -> bool:
     return False
 
 
-async def _ensure_owner(bot: Bot, db: Database, connection_id: str):
+async def _ensure_owner(bot: Bot, db: Database, config: Config, connection_id: str):
     """Владелец подключения; если записи нет (напр. после полной очистки) —
     восстанавливаем её из Telegram через getBusinessConnection."""
+    if not connection_id:
+        return None
     owner = await db.get_owner(connection_id)
-    if owner is not None or not connection_id:
+    if owner is not None:
+        if not await is_authorized_user(owner.owner_id, db, config):
+            logger.warning(
+                "Отклонено событие Business для неавторизованного owner_id=%s",
+                owner.owner_id,
+            )
+            return None
         return owner
     try:
         conn = await bot.get_business_connection(connection_id)
     except Exception as exc:
         logger.warning("Не удалось восстановить подключение %s: %s", connection_id, exc)
+        return None
+    if not await is_authorized_user(conn.user.id, db, config, allow_unbound=True):
+        logger.warning(
+            "Отклонено восстановление подключения %s для неавторизованного user_id=%s",
+            connection_id,
+            conn.user.id,
+        )
         return None
     user_chat_id = getattr(conn, "user_chat_id", None) or conn.user.id
     await db.save_connection(
@@ -239,7 +256,7 @@ async def _notify_media(
         f"💬 Чат: {esc(stored.chat_title)}\n"
         f"🕒 {_fmt_date(stored.date)}"
     )
-    for chat_id in _targets(owner_id, config):
+    for chat_id in notification_targets(owner_id, config):
         try:
             await deliver(
                 bot=bot,
@@ -259,15 +276,14 @@ async def on_business_message(
     message: Message, bot: Bot, db: Database, config: Config
 ) -> None:
     """Новое сообщение в чате владельца — сохраняем для возможного восстановления."""
+    conn_id = message.business_connection_id or ""
     try:
-        stored = await _store(message, db, bot)
-        # Восстанавливаем запись о подключении, если её нет (после очистки).
-        owner = await _ensure_owner(bot, db, message.business_connection_id or "")
+        owner = await _ensure_owner(bot, db, config, conn_id)
+        if owner is None:
+            return
+        stored = await _store(message, db, bot, connection_id=conn_id)
     except Exception as exc:
         logger.exception("Ошибка сохранения business_message: %s", exc)
-        return
-
-    if owner is None:
         return
 
     # Ответ на сообщение с вложением: Telegram присылает исходное сообщение
@@ -277,9 +293,7 @@ async def on_business_message(
     if rep_media:
         try:
             # Копию сохраняем всегда; список исключений влияет только на уведомление.
-            replied = await _store(
-                rep, db, bot, connection_id=message.business_connection_id or ""
-            )
+            replied = await _store(rep, db, bot, connection_id=conn_id)
             if replied.media_path:
                 logger.info("Сохранено вложение из ответа: chat=%s msg=%s",
                             replied.chat_id, replied.message_id)
@@ -311,25 +325,28 @@ async def on_edited_business_message(
     message: Message, bot: Bot, db: Database, config: Config
 ) -> None:
     """Сообщение изменено — показываем владельцу старую и новую версии."""
+    conn_id = message.business_connection_id or ""
+    owner = await _ensure_owner(bot, db, config, conn_id)
+    if owner is None:
+        return
+
     # Трансляция геопозиции обновляется каждые несколько секунд через
     # edited-апдейты. Тихо обновляем копию, но НЕ спамим уведомлениями.
     if _is_location(message):
         try:
-            await _store(message, db, bot)
+            await _store(message, db, bot, connection_id=conn_id)
         except Exception as exc:
             logger.exception("Ошибка обновления геопозиции: %s", exc)
         return
 
-    old = await db.get_message(message.chat.id, message.message_id)
-    owner = await _ensure_owner(bot, db, message.business_connection_id or "")
+    old = await db.get_message(
+        conn_id, message.chat.id, message.message_id, owner_id=owner.owner_id
+    )
     # Обновляем сохранённую копию на новую версию.
     try:
-        await _store(message, db, bot)
+        await _store(message, db, bot, connection_id=conn_id)
     except Exception as exc:
         logger.exception("Ошибка обновления изменённого сообщения: %s", exc)
-
-    if owner is None:
-        return
 
     sender_name = old.from_name if old else user_title(message.from_user)
     chat_title = (old.chat_title if old else None) or message.chat.full_name or str(message.chat.id)
@@ -356,7 +373,7 @@ async def on_edited_business_message(
     body += "\n\n<b>Было:</b>\n" + (esc(old_text) if old_text else "<i>нет сохранённой копии</i>")
     body += "\n\n<b>Стало:</b>\n" + (esc(new_text) if new_text else "<i>(без текста)</i>")
 
-    for chat_id in _targets(owner.owner_id, config):
+    for chat_id in notification_targets(owner.owner_id, config):
         try:
             await bot.send_message(chat_id, body[:4096])
         except Exception as exc:
@@ -364,14 +381,14 @@ async def on_edited_business_message(
 
 
 async def _send_chat_export(
-    bot: Bot, db: Database, config: Config, chat_id: int, chat_name: str,
+    bot: Bot, db: Database, config: Config, owner_id: int, chat_id: int, chat_name: str,
     targets: list[int],
 ) -> None:
     """Присылает HTML-файл со всей сохранённой перепиской этого чата.
 
     Вызывается при массовом удалении, пока копии ещё есть в базе.
     """
-    messages = await db.chat_messages(chat_id)
+    messages = await db.chat_messages(owner_id, chat_id)
     if not messages:
         return
     budget = config.export_media_mb * 1024 * 1024
@@ -404,13 +421,15 @@ async def _send_chat_export(
 
 async def _notify_bulk_delete(
     bot: Bot, db: Database, config: Config, event: BusinessMessagesDeleted,
-    targets: list[int],
+    owner_id: int, targets: list[int],
 ) -> None:
     """Сводное уведомление о массовом удалении (вся переписка/очистка чата)."""
     # Имя собеседника берём из любой сохранённой входящей копии (первые N id).
     sender = None
     for mid in event.message_ids[:20]:
-        stored = await db.get_message(event.chat.id, mid)
+        stored = await db.get_message(
+            event.business_connection_id, event.chat.id, mid, owner_id=owner_id
+        )
         if stored and not stored.outgoing and stored.from_name:
             sender = stored.from_name
             break
@@ -432,7 +451,7 @@ async def _notify_bulk_delete(
         except Exception as exc:
             logger.warning("Ошибка уведомления о массовом удалении: %s", exc)
 
-    await _send_chat_export(bot, db, config, event.chat.id, chat_name, targets)
+    await _send_chat_export(bot, db, config, owner_id, event.chat.id, chat_name, targets)
 
 
 @router.deleted_business_messages()
@@ -469,21 +488,23 @@ async def _process_deletes(
     event: BusinessMessagesDeleted, bot: Bot, db: Database, config: Config
 ) -> None:
     """Присылает владельцу сохранённые копии удалённых сообщений (или сводку)."""
-    owner = await _ensure_owner(bot, db, event.business_connection_id)
+    owner = await _ensure_owner(bot, db, config, event.business_connection_id)
     if owner is None:
-        logger.info("Удаление в неизвестном подключении %s", event.business_connection_id)
+        logger.info("Удаление в неизвестном или неавторизованном подключении %s", event.business_connection_id)
         return
 
-    targets = _targets(owner.owner_id, config)
+    targets = notification_targets(owner.owner_id, config)
 
     # Массовое удаление (очистка/удаление всей переписки у обоих) — одно
     # сводное уведомление вместо потока отдельных.
     if len(event.message_ids) >= config.bulk_delete_threshold:
-        await _notify_bulk_delete(bot, db, config, event, targets)
+        await _notify_bulk_delete(bot, db, config, event, owner.owner_id, targets)
         return
 
     for message_id in event.message_ids:
-        stored = await db.get_message(event.chat.id, message_id)
+        stored = await db.get_message(
+            event.business_connection_id, event.chat.id, message_id, owner_id=owner.owner_id
+        )
 
         if stored is None:
             header = (

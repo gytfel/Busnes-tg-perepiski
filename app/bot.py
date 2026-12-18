@@ -103,6 +103,16 @@ async def main() -> None:
 
     config = load_config()
     platesh = connect_platesh(config)
+    if config.platesh_url and config.archive_chat_id and not config.owner_id:
+        logger.warning(
+            "ARCHIVE_CHAT_ID задан вместе с Platesh, но OWNER_ID не указан — "
+            "архивный канал отключён, чтобы чужие переписки не утекали в него."
+        )
+    elif not config.platesh_url and not config.owner_id:
+        logger.warning(
+            "OWNER_ID не задан — бот привяжется к первому подключившемуся Business-аккаунту. "
+            "Для большей безопасности укажите OWNER_ID в .env."
+        )
 
     db = Database(config.db_path)
     await db.init()

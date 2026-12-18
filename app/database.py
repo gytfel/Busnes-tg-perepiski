@@ -1,6 +1,7 @@
 """Хранилище сообщений и бизнес-подключений на SQLite (aiosqlite)."""
 from __future__ import annotations
 
+import logging
 import os
 import time
 from asyncio import Lock
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 import aiosqlite
 
 from app.media_store import remove_media_files, sweep_media_dir
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS connections (
@@ -34,10 +37,11 @@ CREATE TABLE IF NOT EXISTS messages (
     forward_from  TEXT,
     media_path    TEXT,
     date          INTEGER NOT NULL,
-    PRIMARY KEY (chat_id, message_id)
+    PRIMARY KEY (connection_id, chat_id, message_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conn ON messages(connection_id);
+CREATE INDEX IF NOT EXISTS idx_messages_lookup ON messages(chat_id, message_id);
 """
 
 
@@ -69,10 +73,17 @@ class Database:
         self.path = path
         self._db: aiosqlite.Connection | None = None
         self._lock = Lock()
+        self._bound_owner: int | None = None
 
     async def init(self) -> None:
         self._db = await aiosqlite.connect(self.path)
         self._db.row_factory = aiosqlite.Row
+        # Ограничиваем права на файл БД (только владелец процесса на POSIX).
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
         # Unicode-регистронезависимость: встроенные LOWER/NOCASE в SQLite
         # сворачивают только ASCII, поэтому регистрируем Python-функцию.
         await self._db.create_function(
@@ -81,21 +92,96 @@ class Database:
         await self._db.executescript(SCHEMA)
         await self._migrate()
         await self._db.commit()
+        cur = await self._db.execute(
+            "SELECT owner_id FROM connections ORDER BY updated ASC LIMIT 1"
+        )
+        row = await cur.fetchone()
+        if row is not None:
+            self._bound_owner = int(row["owner_id"])
 
     async def _migrate(self) -> None:
         """Лёгкие миграции для баз, созданных старой версией."""
         assert self._db is not None
         cur = await self._db.execute("PRAGMA table_info(messages)")
-        cols = {row["name"] for row in await cur.fetchall()}
+        rows = await cur.fetchall()
+        cols = {row["name"] for row in rows}
         if "forward_from" not in cols:
             await self._db.execute("ALTER TABLE messages ADD COLUMN forward_from TEXT")
         if "media_path" not in cols:
             await self._db.execute("ALTER TABLE messages ADD COLUMN media_path TEXT")
 
+        cur = await self._db.execute("PRAGMA table_info(messages)")
+        rows = await cur.fetchall()
+        pk_cols = {row["name"] for row in rows if row["pk"]}
+        if pk_cols != {"connection_id", "chat_id", "message_id"}:
+            await self._migrate_messages_pk()
+
+    async def _migrate_messages_pk(self) -> None:
+        """Переводит PRIMARY KEY таблицы messages на (connection_id, chat_id, message_id)."""
+        assert self._db is not None
+        logger.info("Миграция БД: обновление PRIMARY KEY таблицы messages...")
+        await self._db.execute("DROP TABLE IF EXISTS messages_new")
+        await self._db.execute(
+            """
+            CREATE TABLE messages_new (
+                connection_id TEXT NOT NULL,
+                chat_id       INTEGER NOT NULL,
+                message_id    INTEGER NOT NULL,
+                from_id       INTEGER,
+                from_name     TEXT,
+                chat_title    TEXT,
+                outgoing      INTEGER NOT NULL DEFAULT 0,
+                text          TEXT,
+                media_type    TEXT,
+                file_id       TEXT,
+                forward_from  TEXT,
+                media_path    TEXT,
+                date          INTEGER NOT NULL,
+                PRIMARY KEY (connection_id, chat_id, message_id)
+            )
+            """
+        )
+        await self._db.execute(
+            """
+            INSERT OR IGNORE INTO messages_new
+                (connection_id, chat_id, message_id, from_id, from_name, chat_title,
+                 outgoing, text, media_type, file_id, forward_from, media_path, date)
+            SELECT connection_id, chat_id, message_id, from_id, from_name, chat_title,
+                   outgoing, text, media_type, file_id, forward_from, media_path, date
+            FROM messages
+            """
+        )
+        await self._db.execute("DROP TABLE messages")
+        await self._db.execute("ALTER TABLE messages_new RENAME TO messages")
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_conn ON messages(connection_id)"
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_lookup ON messages(chat_id, message_id)"
+        )
+
     async def close(self) -> None:
         if self._db is not None:
             await self._db.close()
             self._db = None
+
+    def bind_owner(self, owner_id: int) -> None:
+        """Фиксирует первого владельца в памяти (защита от перехвата при пустом OWNER_ID)."""
+        if self._bound_owner is None:
+            self._bound_owner = owner_id
+
+    async def get_bound_owner(self) -> int | None:
+        if self._bound_owner is not None:
+            return self._bound_owner
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT owner_id FROM connections ORDER BY updated ASC LIMIT 1"
+            )
+            row = await cur.fetchone()
+        if row is not None:
+            self._bound_owner = int(row["owner_id"])
+        return self._bound_owner
 
     # --- Подключения -------------------------------------------------------
     async def save_connection(
@@ -107,6 +193,7 @@ class Database:
         can_reply: bool,
     ) -> None:
         assert self._db is not None
+        self.bind_owner(owner_id)
         async with self._lock:
             await self._db.execute(
                 """
@@ -163,11 +250,11 @@ class Database:
                      chat_title, outgoing, text, media_type, file_id,
                      forward_from, media_path, date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                ON CONFLICT(connection_id, chat_id, message_id) DO UPDATE SET
                     text         = excluded.text,
                     media_type   = excluded.media_type,
                     file_id      = excluded.file_id,
-                    media_path   = excluded.media_path,
+                    media_path   = COALESCE(excluded.media_path, messages.media_path),
                     from_id      = excluded.from_id,
                     from_name    = excluded.from_name,
                     chat_title   = excluded.chat_title,
@@ -209,13 +296,37 @@ class Database:
             media_path=row["media_path"],
         )
 
-    async def get_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
+    async def get_message(
+        self,
+        connection_id: str,
+        chat_id: int,
+        message_id: int,
+        owner_id: int | None = None,
+    ) -> StoredMessage | None:
+        """Возвращает сохранённое сообщение строго в пределах владельца/подключения."""
         assert self._db is not None
         async with self._lock:
-            cur = await self._db.execute(
-                "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
-                (chat_id, message_id),
-            )
+            if owner_id is not None:
+                cur = await self._db.execute(
+                    """
+                    SELECT m.* FROM messages m
+                    JOIN connections c ON c.connection_id = m.connection_id
+                    WHERE c.owner_id = ? AND m.chat_id = ? AND m.message_id = ?
+                    ORDER BY (m.connection_id = ?) DESC, m.date DESC
+                    LIMIT 1
+                    """,
+                    (owner_id, chat_id, message_id, connection_id),
+                )
+            elif connection_id:
+                cur = await self._db.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE connection_id = ? AND chat_id = ? AND message_id = ?
+                    """,
+                    (connection_id, chat_id, message_id),
+                )
+            else:
+                return None
             row = await cur.fetchone()
         return self._row_to_message(row) if row is not None else None
 
@@ -242,13 +353,20 @@ class Database:
             rows = await cur.fetchall()
         return [self._row_to_message(r) for r in rows]
 
-    async def chat_messages(self, chat_id: int) -> list[StoredMessage]:
-        """Все сохранённые сообщения одного чата (для экспорта при массовом удалении)."""
+    async def chat_messages(self, owner_id: int, chat_id: int) -> list[StoredMessage]:
+        """Все сохранённые сообщения одного чата владельца (для экспорта при массовом удалении)."""
         assert self._db is not None
         async with self._lock:
             cur = await self._db.execute(
-                "SELECT * FROM messages WHERE chat_id = ? ORDER BY date, message_id",
-                (chat_id,),
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ?
+                  AND connection_id IN (
+                      SELECT connection_id FROM connections WHERE owner_id = ?
+                  )
+                ORDER BY date, message_id
+                """,
+                (chat_id, owner_id),
             )
             rows = await cur.fetchall()
         return [self._row_to_message(r) for r in rows]
@@ -282,22 +400,110 @@ class Database:
             cur = await self._db.execute("SELECT DISTINCT owner_id FROM connections")
             return [row["owner_id"] for row in await cur.fetchall()]
 
-    async def clear_messages(self, owner_id: int) -> tuple[int, int]:
-        """Удаляет сообщения владельца, но ОСТАВЛЯЕТ подключение. Сжимает БД.
+    async def purge_owner_messages(
+        self,
+        owner_id: int,
+        keys: list[tuple[str, int, int]] | None = None,
+        *,
+        drop_empty_connections: bool = False,
+    ) -> tuple[int, int, int]:
+        """Удаляет сообщения только указанного owner_id (и опционально его подключения).
 
-        Для авто-обслуживания: освобождает место, бот продолжает работать без
-        переподключения. Возвращает (удалено сообщений, освобождено байт).
+        Если передан keys — удаляются только сообщения из снимка экспорта, чтобы
+        не потерять сообщения, пришедшие во время формирования/отправки файла.
+        Возвращает (удалено сообщений, удалено подключений, освобождено байт).
         """
         assert self._db is not None
+        if keys is not None and not keys:
+            return 0, 0, 0
 
-        def _size() -> int:
-            try:
-                return os.path.getsize(self.path)
-            except OSError:
-                return 0
+        size_before = self.db_size_bytes()
+        deleted_msgs = 0
+        deleted_conns = 0
+        safe_media_paths: list[str] = []
+        owner_conn_ids: list[str] = []
+        should_sweep = False
+        include_unprefixed = False
 
-        size_before = _size()
         async with self._lock:
+            cur = await self._db.execute(
+                "SELECT connection_id FROM connections WHERE owner_id = ?",
+                (owner_id,),
+            )
+            owner_conn_ids = [r["connection_id"] for r in await cur.fetchall()]
+
+            if keys is not None:
+                await self._db.execute(
+                    """
+                    CREATE TEMP TABLE IF NOT EXISTS _purge_keys (
+                        connection_id TEXT NOT NULL,
+                        chat_id       INTEGER NOT NULL,
+                        message_id    INTEGER NOT NULL,
+                        PRIMARY KEY (connection_id, chat_id, message_id)
+                    )
+                    """
+                )
+                await self._db.execute("DELETE FROM _purge_keys")
+                await self._db.executemany(
+                    "INSERT OR IGNORE INTO _purge_keys (connection_id, chat_id, message_id) "
+                    "VALUES (?, ?, ?)",
+                    keys,
+                )
+                cur = await self._db.execute(
+                    """
+                    SELECT DISTINCT m.media_path FROM messages m
+                    JOIN _purge_keys k
+                      ON m.connection_id = k.connection_id
+                     AND m.chat_id = k.chat_id
+                     AND m.message_id = k.message_id
+                    WHERE m.connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                      AND m.media_path IS NOT NULL
+                    """,
+                    (owner_id,),
+                )
+                candidate_paths = [r["media_path"] for r in await cur.fetchall()]
+                cur = await self._db.execute(
+                    """
+                    DELETE FROM messages
+                    WHERE connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                      AND EXISTS (
+                          SELECT 1 FROM _purge_keys k
+                          WHERE k.connection_id = messages.connection_id
+                            AND k.chat_id = messages.chat_id
+                            AND k.message_id = messages.message_id
+                      )
+                    """,
+                    (owner_id,),
+                )
+                deleted_msgs = cur.rowcount if cur.rowcount >= 0 else 0
+                await self._db.execute("DELETE FROM _purge_keys")
+            else:
+                cur = await self._db.execute(
+                    """
+                    SELECT DISTINCT media_path FROM messages
+                    WHERE connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                      AND media_path IS NOT NULL
+                    """,
+                    (owner_id,),
+                )
+                candidate_paths = [r["media_path"] for r in await cur.fetchall()]
+                cur = await self._db.execute(
+                    """
+                    DELETE FROM messages
+                    WHERE connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                    """,
+                    (owner_id,),
+                )
+                deleted_msgs = cur.rowcount if cur.rowcount >= 0 else 0
+
             cur = await self._db.execute(
                 """
                 SELECT COUNT(*) AS c FROM messages
@@ -307,71 +513,69 @@ class Database:
                 """,
                 (owner_id,),
             )
-            count = int((await cur.fetchone())["c"])
-            cur = await self._db.execute(
-                """
-                SELECT media_path FROM messages
-                WHERE connection_id IN (
-                    SELECT connection_id FROM connections WHERE owner_id = ?
+            remaining = int((await cur.fetchone())["c"])
+
+            if drop_empty_connections and remaining == 0:
+                cur = await self._db.execute(
+                    "DELETE FROM connections WHERE owner_id = ?",
+                    (owner_id,),
                 )
-                """,
-                (owner_id,),
-            )
-            media_paths = [r["media_path"] for r in await cur.fetchall()]
-            await self._db.execute(
-                """
-                DELETE FROM messages
-                WHERE connection_id IN (
-                    SELECT connection_id FROM connections WHERE owner_id = ?
+                deleted_conns = cur.rowcount if cur.rowcount >= 0 else 0
+                cur = await self._db.execute(
+                    "SELECT COUNT(DISTINCT owner_id) AS c FROM connections WHERE owner_id != ?",
+                    (owner_id,),
                 )
-                """,
-                (owner_id,),
-            )
+                other_owners = int((await cur.fetchone())["c"])
+                should_sweep = True
+                include_unprefixed = other_owners == 0
+
+            if candidate_paths:
+                await self._db.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _check_media (path TEXT PRIMARY KEY)"
+                )
+                await self._db.execute("DELETE FROM _check_media")
+                await self._db.executemany(
+                    "INSERT OR IGNORE INTO _check_media (path) VALUES (?)",
+                    [(p,) for p in candidate_paths],
+                )
+                cur = await self._db.execute(
+                    """
+                    SELECT c.path FROM _check_media c
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM messages m WHERE m.media_path = c.path
+                    )
+                    """
+                )
+                safe_media_paths = [r["path"] for r in await cur.fetchall()]
+                await self._db.execute("DELETE FROM _check_media")
+
             await self._db.commit()
-            await self._db.execute("VACUUM")
-            await self._db.commit()
-            size_after = _size()
-        remove_media_files(media_paths)
-        return count, max(0, size_before - size_after)
-
-    async def wipe_all(self) -> tuple[int, int, int]:
-        """Полностью очищает БД: ВСЕ сообщения и ВСЕ подключения, затем VACUUM.
-
-        Это «чистый лист»: на сервере не остаётся ни переписки, ни записи о
-        подключении. Бот восстановит подключение сам (getBusinessConnection)
-        при следующем событии. Возвращает (сообщений, подключений, байт освобождено).
-        """
-        assert self._db is not None
-
-        def _size() -> int:
-            try:
-                return os.path.getsize(self.path)
-            except OSError:
-                return 0
-
-        size_before = _size()
-        async with self._lock:
-            cur = await self._db.execute("SELECT COUNT(*) AS c FROM messages")
-            msg_count = int((await cur.fetchone())["c"])
-            cur = await self._db.execute("SELECT COUNT(*) AS c FROM connections")
-            conn_count = int((await cur.fetchone())["c"])
-            cur = await self._db.execute("SELECT media_path FROM messages")
-            media_paths = [r["media_path"] for r in await cur.fetchall()]
-
-            await self._db.execute("DELETE FROM messages")
-            await self._db.execute("DELETE FROM connections")
-            await self._db.commit()
+            remove_media_files(safe_media_paths)
+            if should_sweep:
+                sweep_media_dir(owner_conn_ids, include_unprefixed=include_unprefixed)
 
             # VACUUM нельзя внутри транзакции — после commit() она закрыта.
-            await self._db.execute("VACUUM")
-            await self._db.commit()
-            size_after = _size()
+            try:
+                await self._db.execute("VACUUM")
+                await self._db.commit()
+            except Exception as exc:
+                logger.warning("Не удалось сжать БД (VACUUM): %s", exc)
+            size_after = self.db_size_bytes()
 
-        remove_media_files(media_paths)
-        # Заодно убираем осиротевшие копии (например, после замены медиа при правке).
-        sweep_media_dir()
-        freed = max(0, size_before - size_after)
-        return msg_count, conn_count, freed
+        return deleted_msgs, deleted_conns, max(0, size_before - size_after)
+
+    async def clear_messages(
+        self, owner_id: int, keys: list[tuple[str, int, int]] | None = None
+    ) -> tuple[int, int]:
+        """Удаляет сообщения владельца, но ОСТАВЛЯЕТ подключение. Сжимает БД.
+
+        Для авто-обслуживания: освобождает место, бот продолжает работать без
+        переподключения. Возвращает (удалено сообщений, освобождено байт).
+        """
+        deleted_msgs, _, freed = await self.purge_owner_messages(
+            owner_id, keys=keys, drop_empty_connections=False
+        )
+        return deleted_msgs, freed
 
     async def count_messages(self, owner_id: int) -> int:
         assert self._db is not None
