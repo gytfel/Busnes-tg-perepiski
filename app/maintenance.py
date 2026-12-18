@@ -155,7 +155,7 @@ async def _auto_export_owner(
         logger.warning("Авто-выгрузка: отправка владельцу %s не удалась: %s", owner_id, exc)
         await _notify(bot, owner_id,
                       "⚠️ Авто-выгрузка не удалась (ошибка отправки). "
-                      "База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
+                      "База НЕ очищена — нажмите «📦 Экспорт» вручную.")
         return False
     else:
         for chat_id in targets:
@@ -183,7 +183,7 @@ async def _auto_export_owner(
     if stats.truncated_msgs:
         await _notify(bot, owner_id,
                       "⚠️ Авто-выгрузка частичная: данных больше, чем влезает в лимит "
-                      "частей. База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
+                      "частей. База НЕ очищена — нажмите «📦 Экспорт» вручную.")
         return False
 
     count, freed = await db.clear_messages(owner_id, keys=exported_keys)

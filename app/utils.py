@@ -95,6 +95,18 @@ def esc_limit(text: str | None, max_escaped: int) -> str:
     return esc_split(text, max_escaped)[0]
 
 
+def admin_support_note(admin_contact: str = "") -> str:
+    """Строка про обращение к администратору в критичных и важных случаях."""
+    contact = admin_contact.strip()
+    base = (
+        "🆘 В критических и важных случаях (сбой оплаты, потеря доступа, ошибки "
+        "выгрузки или работы бота) обращайтесь к администратору"
+    )
+    if contact:
+        return f"{base}: {esc(contact)}."
+    return f"{base}."
+
+
 def fmt_ts(ts: int) -> str:
     try:
         return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M")

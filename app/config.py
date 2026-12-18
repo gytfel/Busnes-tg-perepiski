@@ -53,6 +53,8 @@ class Config:
     platesh_products: tuple[str, ...] = ()
     # Ответ на /paysupport — Telegram требует его от ботов, принимающих оплату Stars.
     paysupport_text: str = "По вопросам оплаты и возвратов напишите владельцу бота."
+    # Необязательный контакт администратора для текста /help (например @admin).
+    admin_contact: str = ""
 
     def export_part_file_bytes(self) -> int:
         """Потолок размера одного HTML-файла (48 МБ для обычного Telegram API)."""
@@ -73,6 +75,7 @@ _RELOADABLE_ENV_NAMES = frozenset({
     "AUTO_EXPORT_CHECK_SEC",
     "BULK_DELETE_THRESHOLD",
     "GROUP_NOTIFY_EDITS",
+    "ADMIN_CONTACT",
 })
 
 
@@ -149,6 +152,7 @@ def load_config(env: Mapping[str, str | None] | None = None) -> Config:
         ),
         paysupport_text=_get("PAYSUPPORT_TEXT").strip()
         or "По вопросам оплаты и возвратов напишите владельцу бота.",
+        admin_contact=_get("ADMIN_CONTACT").strip(),
     )
 
 
@@ -167,6 +171,7 @@ _RELOADABLE = (
     "auto_export_check_sec",
     "bulk_delete_threshold",
     "group_notify_edits",
+    "admin_contact",
 )
 
 
