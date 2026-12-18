@@ -350,6 +350,25 @@ class Database:
             media_path=row["media_path"],
         )
 
+    @staticmethod
+    def _like_pattern(query: str) -> str:
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    async def update_media_path(
+        self, connection_id: str, chat_id: int, message_id: int, media_path: str
+    ) -> None:
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                """
+                UPDATE messages SET media_path = ?
+                WHERE connection_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (media_path, connection_id, chat_id, message_id),
+            )
+            await self._db.commit()
+
     async def get_message(
         self,
         connection_id: str,
@@ -389,7 +408,7 @@ class Database:
     ) -> list[StoredMessage]:
         """Поиск по тексту сохранённых сообщений (регистронезависимо)."""
         assert self._db is not None
-        pattern = f"%{query}%"
+        pattern = self._like_pattern(query)
         async with self._lock:
             cur = await self._db.execute(
                 """
@@ -398,7 +417,7 @@ class Database:
                     SELECT connection_id FROM connections WHERE owner_id = ?
                 )
                   AND text IS NOT NULL
-                  AND pylower(text) LIKE pylower(?)
+                  AND pylower(text) LIKE pylower(?) ESCAPE '\\'
                 ORDER BY date DESC
                 LIMIT ?
                 """,
@@ -435,7 +454,7 @@ class Database:
                 WHERE connection_id IN (
                     SELECT connection_id FROM connections WHERE owner_id = ?
                 )
-                ORDER BY chat_title, date
+                ORDER BY COALESCE(chat_title, ''), chat_id, date, message_id
                 """,
                 (owner_id,),
             )
@@ -847,6 +866,20 @@ class Database:
             )
             await self._db.commit()
 
+    async def update_group_media_path(
+        self, chat_id: int, message_id: int, media_path: str
+    ) -> None:
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                """
+                UPDATE group_messages SET media_path = ?
+                WHERE chat_id = ? AND message_id = ?
+                """,
+                (media_path, chat_id, message_id),
+            )
+            await self._db.commit()
+
     async def get_group_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
         assert self._db is not None
         async with self._lock:
@@ -861,14 +894,14 @@ class Database:
         self, chat_id: int, query: str, limit: int = 20
     ) -> list[StoredMessage]:
         assert self._db is not None
-        pattern = f"%{query}%"
+        pattern = self._like_pattern(query)
         async with self._lock:
             cur = await self._db.execute(
                 """
                 SELECT * FROM group_messages
                 WHERE chat_id = ?
                   AND text IS NOT NULL
-                  AND pylower(text) LIKE pylower(?)
+                  AND pylower(text) LIKE pylower(?) ESCAPE '\\'
                 ORDER BY date DESC
                 LIMIT ?
                 """,
