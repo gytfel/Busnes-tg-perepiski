@@ -494,7 +494,7 @@ class PlateshClient:
             self._business_owners[connection_id] = connection.user.id
         return self._business_owners[connection_id]
 
-    def paywall(self, products: Iterable[str] | None = None, *, allow_commands: Iterable[str] = ("paysupport", "terms"),
+    def paywall(self, products: Iterable[str] | None = None, *, allow_commands: Iterable[str] = ("paysupport",),
                 exempt_users: Iterable[int] = (), text: str = PAYWALL_TEXT, business_text: str = BUSINESS_TEXT,
                 method_text: str = METHOD_TEXT, coin_text: str = COIN_TEXT):
         """Middleware aiogram: бот работает только для тех, у кого оплачен доступ.

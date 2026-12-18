@@ -93,15 +93,6 @@ HELP_TEXT = (
     "вашу собственную переписку. Соблюдайте законы вашей страны о записи переписки."
 )
 
-TERMS_TEXT = (
-    "📄 <b>Условия использования</b>\n\n"
-    "Бот работает только с аккаунтами, которые сами подключили его через "
-    "Telegram Business (или в разрешённых группах при наличии подписки), и "
-    "сохраняет проходящие сообщения для последующего восстановления, поиска и экспорта.\n\n"
-    "Вы самостоятельно несёте ответственность за соблюдение законов вашей страны "
-    "о записи переписки и уведомлении собеседников."
-)
-
 SEARCH_LIMIT = 20
 
 
@@ -306,12 +297,6 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
 async def cmd_paysupport(message: Message, config: Config, state: FSMContext) -> None:
     await state.clear()
     await message.answer(esc(config.paysupport_text))
-
-
-@router.message(Command("terms"))
-async def cmd_terms(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(TERMS_TEXT)
 
 
 @router.message(Command("status"))

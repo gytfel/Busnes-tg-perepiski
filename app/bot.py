@@ -116,7 +116,7 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             dp,
             products=config.platesh_products or None,
             # /help не пропускаем: он показывает всё меню бота — без подписки это выглядит как открытый доступ.
-            allow_commands=("paysupport", "terms"),
+            allow_commands=("paysupport",),
             exempt_users=[config.owner_id] if config.owner_id else (),
             text=PAYWALL_TEXT,
             business_text=BUSINESS_PAYWALL_TEXT,
