@@ -18,6 +18,8 @@ BTN_CANCEL = "❌ Отмена"
 
 CB_CONFIRM_EXPORT_CLEAR = "cmd:confirm_export_clear"
 CB_CANCEL_EXPORT_CLEAR = "cmd:cancel_export_clear"
+CB_GRP_CONFIRM_PREFIX = "grp:confirm_clear:"
+CB_GRP_CANCEL_PREFIX = "grp:cancel_clear:"
 
 
 def main_menu() -> ReplyKeyboardMarkup:
@@ -42,21 +44,32 @@ def cancel_menu() -> ReplyKeyboardMarkup:
     )
 
 
-def confirm_export_clear_menu() -> InlineKeyboardMarkup:
+def confirm_export_clear_menu(
+    confirm_data: str = CB_CONFIRM_EXPORT_CLEAR,
+    cancel_data: str = CB_CANCEL_EXPORT_CLEAR,
+) -> InlineKeyboardMarkup:
     """Кнопки подтверждения перед экспортом с удалением данных."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="✅ Да, экспортировать и очистить",
-                    callback_data=CB_CONFIRM_EXPORT_CLEAR,
+                    callback_data=confirm_data,
                 )
             ],
             [
                 InlineKeyboardButton(
                     text="❌ Отмена",
-                    callback_data=CB_CANCEL_EXPORT_CLEAR,
+                    callback_data=cancel_data,
                 )
             ],
         ]
+    )
+
+
+def confirm_group_export_clear_menu(caller_id: int) -> InlineKeyboardMarkup:
+    """Кнопки подтверждения очистки переписки группы (привязаны к инициатору)."""
+    return confirm_export_clear_menu(
+        confirm_data=f"{CB_GRP_CONFIRM_PREFIX}{caller_id}",
+        cancel_data=f"{CB_GRP_CANCEL_PREFIX}{caller_id}",
     )

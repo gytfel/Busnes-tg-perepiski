@@ -65,6 +65,97 @@ def esc(text: str | None) -> str:
     return html.escape(text) if text else ""
 
 
+def esc_limit(text: str | None, max_escaped: int) -> str:
+    """Экранирует строку для HTML, гарантируя длину <= max_escaped без обрыва &...;."""
+    if not text or max_escaped <= 0:
+        return ""
+    raw = text[:max_escaped]
+    out = html.escape(raw)
+    if len(out) <= max_escaped:
+        return out
+    lo, hi = 0, len(raw)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(html.escape(raw[:mid])) + 1 <= max_escaped:
+            lo = mid
+        else:
+            hi = mid - 1
+    return html.escape(raw[:lo]) + "…" if lo > 0 else ""
+
+
+def fmt_ts(ts: int) -> str:
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return "—"
+
+
+def human_size(num: int) -> str:
+    size = float(num)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if size < 1024 or unit == "ГБ":
+            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} ГБ"
+
+
+def is_location_message(message: Message) -> bool:
+    """Геопозиция/трансляция (шлёт десятки edited-апдейтов). Venue статичен."""
+    return (
+        getattr(message, "location", None) is not None
+        and getattr(message, "venue", None) is None
+    )
+
+
+def special_message_text(message: Message) -> str | None:
+    """Человекочитаемое описание для сообщений без текста (гео, контакт и т.п.)."""
+    venue = getattr(message, "venue", None)
+    if venue is not None:
+        return f"📍 {venue.title}, {venue.address}"
+    loc = getattr(message, "location", None)
+    if loc is not None:
+        if getattr(loc, "live_period", None):
+            return "📍 Трансляция геопозиции"
+        return "📍 Геопозиция"
+    contact = getattr(message, "contact", None)
+    if contact is not None:
+        name = " ".join(filter(None, [contact.first_name, contact.last_name]))
+        return f"👤 Контакт: {name} {contact.phone_number}".strip()
+    poll = getattr(message, "poll", None)
+    if poll is not None:
+        return f"📊 Опрос: {poll.question}"
+    dice = getattr(message, "dice", None)
+    if dice is not None:
+        return f"🎲 {dice.emoji}"
+    return None
+
+
+def extract_message_text(message: Message) -> str | None:
+    return message.text or message.caption or special_message_text(message)
+
+
+def forward_origin_label(message: Message) -> str | None:
+    """Источник пересланного сообщения (откуда его переслали в наш чат)."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        otype = str(getattr(origin, "type", ""))
+        if otype == "user":
+            return user_title(getattr(origin, "sender_user", None))
+        if otype == "hidden_user":
+            return getattr(origin, "sender_user_name", None) or "скрытый пользователь"
+        if otype in {"chat", "channel"}:
+            chat = getattr(origin, "sender_chat", None) or getattr(origin, "chat", None)
+            if chat is not None:
+                return getattr(chat, "title", None) or getattr(chat, "full_name", None)
+    if getattr(message, "forward_from", None):
+        return user_title(message.forward_from)
+    if getattr(message, "forward_from_chat", None):
+        return getattr(message.forward_from_chat, "title", None)
+    if getattr(message, "forward_sender_name", None):
+        return message.forward_sender_name
+    return None
+
+
 async def deliver(
     bot: Bot,
     chat_id: int,
