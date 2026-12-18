@@ -20,7 +20,16 @@ from app.export import (
     part_filename,
 )
 from app.media_store import forward_media_now, save_media_copy
-from app.utils import deliver, esc, extract_media, user_title
+from app.utils import (
+    deliver,
+    esc,
+    esc_limit,
+    extract_media,
+    extract_message_text,
+    forward_origin_label,
+    is_location_message,
+    user_title,
+)
 
 logger = logging.getLogger(__name__)
 router = Router(name="business")
@@ -114,78 +123,14 @@ async def on_business_connection(
         logger.warning("Не удалось уведомить владельца о подключении: %s", exc)
 
 
-def _is_location(message: Message) -> bool:
-    """Геопозиция/трансляция (шлёт десятки edited-апдейтов). Venue не считается:
-    у него тоже есть .location, но он статичен и не спамит."""
-    return (
-        getattr(message, "location", None) is not None
-        and getattr(message, "venue", None) is None
-    )
-
-
-def _special_text(message: Message) -> str | None:
-    """Человекочитаемое описание для сообщений без текста (гео, контакт и т.п.)."""
-    # Venue проверяем до location: у venue есть и .venue, и .location.
-    venue = getattr(message, "venue", None)
-    if venue is not None:
-        return f"📍 {venue.title}, {venue.address}"
-    loc = getattr(message, "location", None)
-    if loc is not None:
-        if getattr(loc, "live_period", None):
-            return "📍 Трансляция геопозиции"
-        return "📍 Геопозиция"
-    contact = getattr(message, "contact", None)
-    if contact is not None:
-        name = " ".join(filter(None, [contact.first_name, contact.last_name]))
-        return f"👤 Контакт: {name} {contact.phone_number}".strip()
-    poll = getattr(message, "poll", None)
-    if poll is not None:
-        return f"📊 Опрос: {poll.question}"
-    dice = getattr(message, "dice", None)
-    if dice is not None:
-        return f"🎲 {dice.emoji}"
-    return None
-
-
-def _forward_origin(message: Message) -> str | None:
-    """Источник пересланного сообщения (откуда его переслали в наш чат)."""
-    origin = getattr(message, "forward_origin", None)
-    if origin is not None:
-        otype = str(getattr(origin, "type", ""))
-        if otype == "user":
-            return user_title(getattr(origin, "sender_user", None))
-        if otype == "hidden_user":
-            return getattr(origin, "sender_user_name", None) or "скрытый пользователь"
-        if otype == "chat":
-            chat = getattr(origin, "sender_chat", None)
-            if chat is not None:
-                return getattr(chat, "title", None) or getattr(chat, "full_name", None)
-        if otype == "channel":
-            chat = getattr(origin, "chat", None)
-            if chat is not None:
-                return getattr(chat, "title", None)
-    # Фолбэк для старых версий API.
-    if getattr(message, "forward_from", None):
-        return user_title(message.forward_from)
-    if getattr(message, "forward_from_chat", None):
-        return getattr(message.forward_from_chat, "title", None)
-    if getattr(message, "forward_sender_name", None):
-        return message.forward_sender_name
-    return None
-
-
 async def _store(
     message: Message, db: Database, bot: Bot, connection_id: str | None = None
 ) -> StoredMessage:
     conn_id = connection_id or message.business_connection_id or ""
     media_type, file_id = extract_media(message)
     chat = message.chat
-    # Скачиваем медиа сразу: одноразовые вложения потом не откроются.
-    media_path = None
-    if media_type and file_id:
-        media_path = await save_media_copy(
-            bot, chat.id, message.message_id, media_type, file_id, connection_id=conn_id
-        )
+    # Сначала мгновенно фиксируем метаданные в БД: если собеседник удалит
+    # тяжёлый файл через секунду (пока он качается), запись уже будет в базе.
     stored = StoredMessage(
         connection_id=conn_id,
         chat_id=chat.id,
@@ -194,14 +139,22 @@ async def _store(
         from_name=user_title(message.from_user),
         chat_title=chat.full_name or chat.title or str(chat.id),
         outgoing=_is_outgoing(message),
-        text=message.text or message.caption or _special_text(message),
+        text=extract_message_text(message),
         media_type=media_type,
         file_id=file_id,
         date=int(message.date.timestamp()) if message.date else 0,
-        forward_from=_forward_origin(message),
-        media_path=media_path,
+        forward_from=forward_origin_label(message),
+        media_path=None,
     )
     await db.save_message(stored)
+
+    if media_type and file_id:
+        media_path = await save_media_copy(
+            bot, chat.id, message.message_id, media_type, file_id, connection_id=conn_id
+        )
+        if media_path:
+            await db.update_media_path(conn_id, chat.id, message.message_id, media_path)
+            stored.media_path = media_path
     return stored
 
 
@@ -291,24 +244,28 @@ async def on_business_message(
         return
 
     # Ответ на сообщение с вложением: Telegram присылает исходное сообщение
-    # в reply_to_message. Сохраняем его медиа сейчас, даже если оно одноразовое.
+    # в reply_to_message. Сохраняем его медиа, если копии ещё не было.
     rep = message.reply_to_message
     rep_media = extract_media(rep)[0] if rep is not None else None
-    if rep_media:
+    if rep is not None and rep_media:
         try:
-            # Копию сохраняем всегда; список исключений влияет только на уведомление.
-            replied = await _store(rep, db, bot, connection_id=conn_id)
-            if replied.media_path:
-                logger.info("Сохранено вложение из ответа: chat=%s msg=%s",
-                            replied.chat_id, replied.message_id)
-            else:
-                logger.warning("Вложение из ответа не скачалось: chat=%s msg=%s",
-                               replied.chat_id, replied.message_id)
-            if forward_media_now() and rep_media not in _NO_IMMEDIATE_NOTIFY:
-                await _notify_media(
-                    bot, config, owner.owner_id, replied,
-                    "📎 <b>Сохранено вложение, на которое вы ответили</b>",
-                )
+            existing = await db.get_message(
+                conn_id, rep.chat.id, rep.message_id, owner_id=owner.owner_id
+            )
+            need_notify = existing is None or not existing.media_path
+            if need_notify:
+                replied = await _store(rep, db, bot, connection_id=conn_id)
+                if replied.media_path:
+                    logger.info("Сохранено вложение из ответа: chat=%s msg=%s",
+                                replied.chat_id, replied.message_id)
+                else:
+                    logger.warning("Вложение из ответа не скачалось: chat=%s msg=%s",
+                                   replied.chat_id, replied.message_id)
+                if forward_media_now() and rep_media not in _NO_IMMEDIATE_NOTIFY:
+                    await _notify_media(
+                        bot, config, owner.owner_id, replied,
+                        "📎 <b>Сохранено вложение, на которое вы ответили</b>",
+                    )
         except Exception as exc:
             logger.exception("Ошибка сохранения вложения из ответа: %s", exc)
 
@@ -336,7 +293,7 @@ async def on_edited_business_message(
 
     # Трансляция геопозиции обновляется каждые несколько секунд через
     # edited-апдейты. Тихо обновляем копию, но НЕ спамим уведомлениями.
-    if _is_location(message):
+    if is_location_message(message):
         try:
             await _store(message, db, bot, connection_id=conn_id)
         except Exception as exc:
@@ -353,9 +310,14 @@ async def on_edited_business_message(
         logger.exception("Ошибка обновления изменённого сообщения: %s", exc)
 
     sender_name = old.from_name if old else user_title(message.from_user)
-    chat_title = (old.chat_title if old else None) or message.chat.full_name or str(message.chat.id)
+    chat_title = (
+        (old.chat_title if old else None)
+        or message.chat.full_name
+        or message.chat.title
+        or str(message.chat.id)
+    )
     old_text = old.text if old else None
-    new_text = message.text or message.caption or _special_text(message)
+    new_text = extract_message_text(message)
 
     # Нечего показывать: нет ни старой копии, ни нового текста — не шумим.
     if not old_text and not new_text:
@@ -368,18 +330,19 @@ async def on_edited_business_message(
     if _edit_too_frequent(message.chat.id, message.message_id):
         return
 
-    header = (
+    old_html = esc_limit(old_text, 1600) if old_text else "<i>нет сохранённой копии</i>"
+    new_html = esc_limit(new_text, 1600) if new_text else "<i>(без текста)</i>"
+    body = (
         "✏️ <b>Сообщение изменено</b>\n"
-        f"👤 {esc(sender_name)}\n"
-        f"💬 Чат: {esc(chat_title)}"
+        f"👤 {esc_limit(sender_name, 200)}\n"
+        f"💬 Чат: {esc_limit(chat_title, 200)}\n\n"
+        f"<b>Было:</b>\n{old_html}\n\n"
+        f"<b>Стало:</b>\n{new_html}"
     )
-    body = header
-    body += "\n\n<b>Было:</b>\n" + (esc(old_text) if old_text else "<i>нет сохранённой копии</i>")
-    body += "\n\n<b>Стало:</b>\n" + (esc(new_text) if new_text else "<i>(без текста)</i>")
 
     for chat_id in notification_targets(owner.owner_id, config):
         try:
-            await bot.send_message(chat_id, body[:4096])
+            await bot.send_message(chat_id, body)
         except Exception as exc:
             logger.warning("Не удалось отправить уведомление об изменении: %s", exc)
 
@@ -513,6 +476,18 @@ async def _process_deletes(
     # Массовое удаление (очистка/удаление всей переписки у обоих) — одно
     # сводное уведомление вместо потока отдельных.
     if len(event.message_ids) >= config.bulk_delete_threshold:
+        if not config.notify_own_deletions:
+            sample = [
+                await db.get_message(
+                    event.business_connection_id,
+                    event.chat.id,
+                    mid,
+                    owner_id=owner.owner_id,
+                )
+                for mid in event.message_ids[:20]
+            ]
+            if sample and all(m is not None and m.outgoing for m in sample):
+                return
         await _notify_bulk_delete(bot, db, config, event, owner.owner_id, targets)
         return
 

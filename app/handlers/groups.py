@@ -207,11 +207,6 @@ async def _store_group_message(
     from_id, from_name = _sender_meta(message)
     media_type, file_id = extract_media(message)
     conn_id = f"group:{chat.id}"
-    media_path = None
-    if media_type and file_id:
-        media_path = await save_media_copy(
-            bot, chat.id, message.message_id, media_type, file_id, connection_id=conn_id
-        )
     text = override_text if override_text is not None else extract_message_text(message)
     stored = StoredMessage(
         connection_id=conn_id,
@@ -226,9 +221,17 @@ async def _store_group_message(
         file_id=file_id,
         date=int(message.date.timestamp()) if message.date else 0,
         forward_from=forward_origin_label(message),
-        media_path=media_path,
+        media_path=None,
     )
     await db.save_group_message(stored)
+
+    if media_type and file_id:
+        media_path = await save_media_copy(
+            bot, chat.id, message.message_id, media_type, file_id, connection_id=conn_id
+        )
+        if media_path:
+            await db.update_group_media_path(chat.id, message.message_id, media_path)
+            stored.media_path = media_path
     return stored
 
 
@@ -514,14 +517,21 @@ async def cmd_group_search(
         await message.answer(f"🔍 По запросу «{esc(query)}» в этой группе ничего не найдено.")
         return
 
-    lines = [f"🔍 Найдено в группе (до {SEARCH_LIMIT}) по «{esc(query)}»:", ""]
+    header = f"🔍 Найдено в группе (до {SEARCH_LIMIT}) по «{esc_limit(query, 120)}»:\n"
+    lines = [header]
+    total_len = len(header)
     for m in results:
         who = m.from_name or "участник"
-        snippet = (m.text or "")[:180]
-        lines.append(f"👤 <b>{esc(who)}</b> · {fmt_ts(m.date)}")
-        lines.append(esc(snippet) or "<i>(без текста)</i>")
-        lines.append("")
-    await message.answer("\n".join(lines)[:4096])
+        block = (
+            f"👤 <b>{esc_limit(who, 80)}</b> · {fmt_ts(m.date)}\n"
+            + (esc_limit(m.text, 280) or "<i>(без текста)</i>")
+            + "\n"
+        )
+        if total_len + len(block) + 1 > 4000:
+            break
+        lines.append(block)
+        total_len += len(block) + 1
+    await message.answer("\n".join(lines))
 
 
 @router.message(Command("export"))
