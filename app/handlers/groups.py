@@ -29,6 +29,7 @@ from app.export import (
 from app.media_store import save_media_copy
 from app.platesh_client import PlateshClient
 from app.utils import (
+    admin_support_note,
     esc,
     esc_limit,
     extract_media,
@@ -57,18 +58,23 @@ _active_group_exports: set[int] = set()
 
 SEARCH_LIMIT = 15
 
-GROUP_HELP_TEXT = (
-    "ℹ️ <b>Работа в группе</b>\n\n"
-    "Бот сохраняет сообщения и историю правок этой группы, пока хотя бы у одного "
-    "участника или администратора активна подписка.\n\n"
-    "<b>Команды (для админов группы и подписчиков):</b>\n"
-    "• /status — статус и количество сохранённых сообщений группы\n"
-    "• /search <i>слово</i> — поиск по переписке группы\n"
-    "• /export — выгрузить переписку группы в HTML\n"
-    "• /export_clear — выгрузить и очистить архив этой группы\n\n"
-    "⚠️ В обычных группах Telegram не сообщает ботам об удалении сообщений "
-    "(только новые сообщения и правки), но всё уже присланное сохраняется в архиве."
-)
+def build_group_help_text(admin_contact: str = "") -> str:
+    return (
+        "ℹ️ <b>Работа в группе</b>\n\n"
+        "Бот сохраняет сообщения и историю правок этой группы, пока хотя бы у одного "
+        "участника или администратора активна подписка.\n\n"
+        "<b>Команды (для админов группы и подписчиков):</b>\n"
+        "• /status — статус и количество сохранённых сообщений группы\n"
+        "• /search <i>слово</i> — поиск по переписке группы\n"
+        "• /export — выгрузить переписку группы в HTML\n"
+        "• /export_clear — выгрузить и очистить архив этой группы\n\n"
+        f"{admin_support_note(admin_contact)}\n\n"
+        "⚠️ В обычных группах Telegram не сообщает ботам об удалении сообщений "
+        "(только новые сообщения и правки), но всё уже присланное сохраняется в архиве."
+    )
+
+
+GROUP_HELP_TEXT = build_group_help_text()
 
 
 def _is_archive_chat(chat_id: int, config: Config) -> bool:
@@ -474,7 +480,7 @@ async def cmd_group_help(
         bot, db, config, platesh, message.chat, actor_id=actor_id, force_refresh=True
     ):
         return
-    await message.answer(GROUP_HELP_TEXT)
+    await message.answer(build_group_help_text(config.admin_contact))
 
 
 @router.message(Command("status"))

@@ -27,7 +27,7 @@ from app.export import (
     part_caption,
     part_filename,
 )
-from app.utils import esc, esc_limit, fmt_ts, human_size
+from app.utils import admin_support_note, esc, esc_limit, fmt_ts, human_size
 
 logger = logging.getLogger(__name__)
 router = Router(name="commands")
@@ -81,17 +81,21 @@ START_TEXT = (
     "Пользуйтесь <b>кнопками снизу</b> 👇"
 )
 
-HELP_TEXT = (
-    "ℹ️ <b>Справка</b>\n\n"
-    "📊 <b>Статус</b> — активные подключения и число сохранённых сообщений\n"
-    "🔍 <b>Поиск</b> — найти сообщение по тексту (нажмите и введите слово)\n"
-    "📦 <b>Экспорт</b> — выгрузить всю переписку в HTML-файл\n"
-    "🧹 <b>Экспорт и очистка</b> — выгрузить файл и затем <b>стереть</b> "
-    "сохранённое с сервера (только после успешной отправки файла)\n\n"
-    "Те же действия есть и командами: /status, /search, /export, /export_clear.\n\n"
-    "⚠️ Бот работает только с аккаунтом, который сам его подключил, и обрабатывает "
-    "вашу собственную переписку. Соблюдайте законы вашей страны о записи переписки."
-)
+def build_help_text(admin_contact: str = "") -> str:
+    return (
+        "ℹ️ <b>Справка</b>\n\n"
+        "📊 <b>Статус</b> — активные подключения и число сохранённых сообщений\n"
+        "🔍 <b>Поиск</b> — найти сообщение по тексту (нажмите и введите слово)\n"
+        "📦 <b>Экспорт</b> — выгрузить всю переписку в HTML-файл и затем <b>стереть</b> "
+        "сохранённое с сервера (после подтверждения и успешной отправки файла)\n\n"
+        "Те же действия есть и командами: /status, /search, /export_clear.\n\n"
+        f"{admin_support_note(admin_contact)}\n\n"
+        "⚠️ Бот работает только с аккаунтом, который сам его подключил, и обрабатывает "
+        "вашу собственную переписку. Соблюдайте законы вашей страны о записи переписки."
+    )
+
+
+HELP_TEXT = build_help_text()
 
 SEARCH_LIMIT = 20
 
@@ -288,9 +292,9 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message, state: FSMContext) -> None:
+async def cmd_help(message: Message, config: Config, state: FSMContext) -> None:
     await state.clear()
-    await message.answer(HELP_TEXT, reply_markup=kb.main_menu())
+    await message.answer(build_help_text(config.admin_contact), reply_markup=kb.main_menu())
 
 
 @router.message(Command("paysupport"))
@@ -344,17 +348,8 @@ async def btn_status(message: Message, db: Database, state: FSMContext) -> None:
     await _show_status(message, db)
 
 
-@router.message(F.text == kb.BTN_EXPORT)
+@router.message(F.text.in_({kb.BTN_EXPORT, kb.BTN_LEGACY_EXPORT_CLEAR}))
 async def btn_export(
-    message: Message, db: Database, state: FSMContext, bot: Bot, config: Config
-) -> None:
-    await state.clear()
-    if message.from_user is not None:
-        await _do_export(message, db, bot, config, owner_id=message.from_user.id)
-
-
-@router.message(F.text == kb.BTN_EXPORT_CLEAR)
-async def btn_export_clear(
     message: Message, db: Database, state: FSMContext
 ) -> None:
     await state.clear()
@@ -392,9 +387,9 @@ async def cb_cancel_export_clear(callback: CallbackQuery) -> None:
 
 
 @router.message(F.text == kb.BTN_HELP)
-async def btn_help(message: Message, state: FSMContext) -> None:
+async def btn_help(message: Message, config: Config, state: FSMContext) -> None:
     await state.clear()
-    await message.answer(HELP_TEXT, reply_markup=kb.main_menu())
+    await message.answer(build_help_text(config.admin_contact), reply_markup=kb.main_menu())
 
 
 @router.message(F.text == kb.BTN_SEARCH)
