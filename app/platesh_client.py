@@ -506,7 +506,8 @@ class PlateshClient:
                     return await business(handler, event, data)
                 if isinstance(event, Message):
                     chat, user = event.chat, event.from_user
-                    if event.successful_payment or (event.text and event.text.split()[0].split("@")[0] in allowed):
+                    parts = event.text.split() if event.text else []
+                    if event.successful_payment or (parts and parts[0].split("@")[0].lower() in allowed):
                         return await handler(event, data)
                 elif isinstance(event, CallbackQuery):
                     chat, user = (event.message.chat if event.message else None), event.from_user
