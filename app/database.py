@@ -42,6 +42,44 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_conn ON messages(connection_id);
 CREATE INDEX IF NOT EXISTS idx_messages_lookup ON messages(chat_id, message_id);
+
+CREATE TABLE IF NOT EXISTS known_users (
+    user_id INTEGER PRIMARY KEY,
+    updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    chat_id    INTEGER PRIMARY KEY,
+    title      TEXT,
+    sponsor_id INTEGER,
+    is_active  INTEGER NOT NULL DEFAULT 0,
+    added_by   INTEGER,
+    updated    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    chat_id   INTEGER NOT NULL,
+    user_id   INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+    chat_id      INTEGER NOT NULL,
+    message_id   INTEGER NOT NULL,
+    from_id      INTEGER,
+    from_name    TEXT,
+    chat_title   TEXT,
+    text         TEXT,
+    media_type   TEXT,
+    file_id      TEXT,
+    forward_from TEXT,
+    media_path   TEXT,
+    date         INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_messages_chat ON group_messages(chat_id, date);
 """
 
 
@@ -68,12 +106,24 @@ class ConnectionOwner:
     user_chat_id: int | None
 
 
+@dataclass(slots=True)
+class GroupRecord:
+    chat_id: int
+    title: str | None
+    sponsor_id: int | None
+    is_active: bool
+    added_by: int | None
+    updated: int
+
+
 class Database:
     def __init__(self, path: str) -> None:
         self.path = path
         self._db: aiosqlite.Connection | None = None
         self._lock = Lock()
         self._bound_owner: int | None = None
+        self._known_users: set[int] = set()
+        self._group_members_seen: set[tuple[int, int]] = set()
 
     async def init(self) -> None:
         self._db = await aiosqlite.connect(self.path)
@@ -98,6 +148,10 @@ class Database:
         row = await cur.fetchone()
         if row is not None:
             self._bound_owner = int(row["owner_id"])
+        cur = await self._db.execute(
+            "SELECT user_id FROM known_users UNION SELECT owner_id AS user_id FROM connections"
+        )
+        self._known_users = {int(r["user_id"]) for r in await cur.fetchall()}
 
     async def _migrate(self) -> None:
         """Лёгкие миграции для баз, созданных старой версией."""
@@ -529,40 +583,49 @@ class Database:
                 should_sweep = True
                 include_unprefixed = other_owners == 0
 
-            if candidate_paths:
-                await self._db.execute(
-                    "CREATE TEMP TABLE IF NOT EXISTS _check_media (path TEXT PRIMARY KEY)"
-                )
-                await self._db.execute("DELETE FROM _check_media")
-                await self._db.executemany(
-                    "INSERT OR IGNORE INTO _check_media (path) VALUES (?)",
-                    [(p,) for p in candidate_paths],
-                )
-                cur = await self._db.execute(
-                    """
-                    SELECT c.path FROM _check_media c
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM messages m WHERE m.media_path = c.path
-                    )
-                    """
-                )
-                safe_media_paths = [r["path"] for r in await cur.fetchall()]
-                await self._db.execute("DELETE FROM _check_media")
+            safe_media_paths = await self._filter_unreferenced_media(candidate_paths)
 
             await self._db.commit()
             remove_media_files(safe_media_paths)
             if should_sweep:
                 sweep_media_dir(owner_conn_ids, include_unprefixed=include_unprefixed)
 
-            # VACUUM нельзя внутри транзакции — после commit() она закрыта.
-            try:
-                await self._db.execute("VACUUM")
-                await self._db.commit()
-            except Exception as exc:
-                logger.warning("Не удалось сжать БД (VACUUM): %s", exc)
+            await self._try_vacuum()
             size_after = self.db_size_bytes()
 
         return deleted_msgs, deleted_conns, max(0, size_before - size_after)
+
+    async def _filter_unreferenced_media(self, candidate_paths: list[str]) -> list[str]:
+        """Возвращает только те пути, на которые больше нет ссылок в БД."""
+        if not candidate_paths:
+            return []
+        assert self._db is not None
+        await self._db.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS _check_media (path TEXT PRIMARY KEY)"
+        )
+        await self._db.execute("DELETE FROM _check_media")
+        await self._db.executemany(
+            "INSERT OR IGNORE INTO _check_media (path) VALUES (?)",
+            [(p,) for p in candidate_paths],
+        )
+        cur = await self._db.execute(
+            """
+            SELECT c.path FROM _check_media c
+            WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_path = c.path)
+              AND NOT EXISTS (SELECT 1 FROM group_messages g WHERE g.media_path = c.path)
+            """
+        )
+        safe = [r["path"] for r in await cur.fetchall()]
+        await self._db.execute("DELETE FROM _check_media")
+        return safe
+
+    async def _try_vacuum(self) -> None:
+        assert self._db is not None
+        try:
+            await self._db.execute("VACUUM")
+            await self._db.commit()
+        except Exception as exc:
+            logger.warning("Не удалось сжать БД (VACUUM): %s", exc)
 
     async def clear_messages(
         self, owner_id: int, keys: list[tuple[str, int, int]] | None = None
@@ -591,3 +654,316 @@ class Database:
             )
             row = await cur.fetchone()
         return int(row["c"]) if row else 0
+
+    # --- Пользователи и группы ---------------------------------------------
+    async def record_known_user(self, user_id: int) -> None:
+        if user_id <= 0 or user_id in self._known_users:
+            return
+        assert self._db is not None
+        self._known_users.add(user_id)
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO known_users (user_id, updated) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET updated = excluded.updated
+                """,
+                (user_id, int(time.time())),
+            )
+            await self._db.commit()
+
+    async def upsert_group(
+        self,
+        chat_id: int,
+        title: str | None,
+        *,
+        sponsor_id: int | None,
+        is_active: bool,
+        added_by: int | None = None,
+    ) -> None:
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO groups (chat_id, title, sponsor_id, is_active, added_by, updated)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    title      = COALESCE(excluded.title, groups.title),
+                    sponsor_id = excluded.sponsor_id,
+                    is_active  = excluded.is_active,
+                    added_by   = COALESCE(excluded.added_by, groups.added_by),
+                    updated    = excluded.updated
+                """,
+                (chat_id, title, sponsor_id, int(is_active), added_by, int(time.time())),
+            )
+            await self._db.commit()
+
+    async def get_group(self, chat_id: int) -> GroupRecord | None:
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return GroupRecord(
+            chat_id=int(row["chat_id"]),
+            title=row["title"],
+            sponsor_id=row["sponsor_id"],
+            is_active=bool(row["is_active"]),
+            added_by=row["added_by"],
+            updated=int(row["updated"]),
+        )
+
+    async def set_group_active(
+        self, chat_id: int, active: bool, sponsor_id: int | None = None
+    ) -> None:
+        assert self._db is not None
+        now = int(time.time())
+        async with self._lock:
+            if not active:
+                await self._db.execute(
+                    "UPDATE groups SET is_active = 0, sponsor_id = NULL, updated = ? WHERE chat_id = ?",
+                    (now, chat_id),
+                )
+            elif sponsor_id is not None:
+                await self._db.execute(
+                    "UPDATE groups SET is_active = 1, sponsor_id = ?, updated = ? WHERE chat_id = ?",
+                    (sponsor_id, now, chat_id),
+                )
+            else:
+                await self._db.execute(
+                    "UPDATE groups SET is_active = 1, updated = ? WHERE chat_id = ?",
+                    (now, chat_id),
+                )
+            await self._db.commit()
+
+    async def active_group_ids(self) -> list[int]:
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT chat_id FROM groups WHERE is_active = 1 ORDER BY updated DESC"
+            )
+            return [int(r["chat_id"]) for r in await cur.fetchall()]
+
+    async def record_group_member(self, chat_id: int, user_id: int) -> None:
+        if user_id <= 0:
+            return
+        await self.record_known_user(user_id)
+        key = (chat_id, user_id)
+        if key in self._group_members_seen:
+            return
+        assert self._db is not None
+        self._group_members_seen.add(key)
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO group_members (chat_id, user_id, last_seen)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (chat_id, user_id, int(time.time())),
+            )
+            await self._db.commit()
+
+    async def remove_group_member(self, chat_id: int, user_id: int) -> None:
+        self._group_members_seen.discard((chat_id, user_id))
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                "DELETE FROM group_members WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+            await self._db.commit()
+
+    async def group_candidates(self, chat_id: int) -> list[int]:
+        """ID известных участников группы и всех известных пользователей бота."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT user_id FROM group_members WHERE chat_id = ?
+                UNION
+                SELECT added_by AS user_id FROM groups WHERE chat_id = ? AND added_by IS NOT NULL
+                UNION
+                SELECT owner_id AS user_id FROM connections
+                UNION
+                SELECT user_id FROM known_users
+                """,
+                (chat_id, chat_id),
+            )
+            rows = await cur.fetchall()
+        return [int(r["user_id"]) for r in rows if r["user_id"]]
+
+    @staticmethod
+    def _row_to_group_message(row: aiosqlite.Row) -> StoredMessage:
+        chat_id = int(row["chat_id"])
+        return StoredMessage(
+            connection_id=f"group:{chat_id}",
+            chat_id=chat_id,
+            message_id=int(row["message_id"]),
+            from_id=row["from_id"],
+            from_name=row["from_name"],
+            chat_title=row["chat_title"],
+            outgoing=False,
+            text=row["text"],
+            media_type=row["media_type"],
+            file_id=row["file_id"],
+            date=int(row["date"]),
+            forward_from=row["forward_from"],
+            media_path=row["media_path"],
+        )
+
+    async def save_group_message(self, msg: StoredMessage) -> None:
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO group_messages
+                    (chat_id, message_id, from_id, from_name, chat_title,
+                     text, media_type, file_id, forward_from, media_path, date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                    text         = excluded.text,
+                    media_type   = excluded.media_type,
+                    file_id      = excluded.file_id,
+                    media_path   = COALESCE(excluded.media_path, group_messages.media_path),
+                    from_id      = COALESCE(excluded.from_id, group_messages.from_id),
+                    from_name    = excluded.from_name,
+                    chat_title   = excluded.chat_title,
+                    forward_from = COALESCE(excluded.forward_from, group_messages.forward_from)
+                """,
+                (
+                    msg.chat_id,
+                    msg.message_id,
+                    msg.from_id,
+                    msg.from_name,
+                    msg.chat_title,
+                    msg.text,
+                    msg.media_type,
+                    msg.file_id,
+                    msg.forward_from,
+                    msg.media_path,
+                    msg.date,
+                ),
+            )
+            await self._db.commit()
+
+    async def get_group_message(self, chat_id: int, message_id: int) -> StoredMessage | None:
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT * FROM group_messages WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            )
+            row = await cur.fetchone()
+        return self._row_to_group_message(row) if row is not None else None
+
+    async def search_group_messages(
+        self, chat_id: int, query: str, limit: int = 20
+    ) -> list[StoredMessage]:
+        assert self._db is not None
+        pattern = f"%{query}%"
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT * FROM group_messages
+                WHERE chat_id = ?
+                  AND text IS NOT NULL
+                  AND pylower(text) LIKE pylower(?)
+                ORDER BY date DESC
+                LIMIT ?
+                """,
+                (chat_id, pattern, limit),
+            )
+            rows = await cur.fetchall()
+        return [self._row_to_group_message(r) for r in rows]
+
+    async def all_group_messages(self, chat_id: int) -> list[StoredMessage]:
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT * FROM group_messages WHERE chat_id = ? ORDER BY date, message_id",
+                (chat_id,),
+            )
+            rows = await cur.fetchall()
+        return [self._row_to_group_message(r) for r in rows]
+
+    async def count_group_messages(self, chat_id: int) -> int:
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT COUNT(*) AS c FROM group_messages WHERE chat_id = ?",
+                (chat_id,),
+            )
+            row = await cur.fetchone()
+        return int(row["c"]) if row else 0
+
+    async def purge_group_messages(
+        self, chat_id: int, keys: list[tuple[str, int, int]] | None = None
+    ) -> tuple[int, int]:
+        """Удаляет сообщения конкретной группы (или снимок) и её медиафайлы."""
+        assert self._db is not None
+        msg_ids = [mid for _, cid, mid in keys if cid == chat_id] if keys is not None else None
+        if keys is not None and not msg_ids:
+            return 0, 0
+
+        size_before = self.db_size_bytes()
+        deleted_msgs = 0
+        async with self._lock:
+            if msg_ids is not None:
+                await self._db.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _purge_grp_ids (message_id INTEGER PRIMARY KEY)"
+                )
+                await self._db.execute("DELETE FROM _purge_grp_ids")
+                await self._db.executemany(
+                    "INSERT OR IGNORE INTO _purge_grp_ids (message_id) VALUES (?)",
+                    [(mid,) for mid in msg_ids],
+                )
+                cur = await self._db.execute(
+                    """
+                    SELECT DISTINCT media_path FROM group_messages
+                    WHERE chat_id = ?
+                      AND media_path IS NOT NULL
+                      AND message_id IN (SELECT message_id FROM _purge_grp_ids)
+                    """,
+                    (chat_id,),
+                )
+                candidate_paths = [r["media_path"] for r in await cur.fetchall()]
+                cur = await self._db.execute(
+                    """
+                    DELETE FROM group_messages
+                    WHERE chat_id = ?
+                      AND message_id IN (SELECT message_id FROM _purge_grp_ids)
+                    """,
+                    (chat_id,),
+                )
+                deleted_msgs = cur.rowcount if cur.rowcount >= 0 else 0
+                await self._db.execute("DELETE FROM _purge_grp_ids")
+            else:
+                cur = await self._db.execute(
+                    """
+                    SELECT DISTINCT media_path FROM group_messages
+                    WHERE chat_id = ? AND media_path IS NOT NULL
+                    """,
+                    (chat_id,),
+                )
+                candidate_paths = [r["media_path"] for r in await cur.fetchall()]
+                cur = await self._db.execute(
+                    "DELETE FROM group_messages WHERE chat_id = ?", (chat_id,)
+                )
+                deleted_msgs = cur.rowcount if cur.rowcount >= 0 else 0
+
+            cur = await self._db.execute(
+                "SELECT COUNT(*) AS c FROM group_messages WHERE chat_id = ?", (chat_id,)
+            )
+            remaining = int((await cur.fetchone())["c"])
+            safe_media_paths = await self._filter_unreferenced_media(candidate_paths)
+
+            await self._db.commit()
+            remove_media_files(safe_media_paths)
+            if remaining == 0:
+                sweep_media_dir([f"group:{chat_id}"], include_unprefixed=False)
+
+            await self._try_vacuum()
+            size_after = self.db_size_bytes()
+
+        return deleted_msgs, max(0, size_before - size_after)
