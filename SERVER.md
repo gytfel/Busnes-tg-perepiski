@@ -125,6 +125,7 @@ cd /opt/platesh && ./run.sh grant 123456789 30
 | `EXPORT_MEDIA_MB` | сколько МБ медиа класть в один экспорт (0–35, по умолчанию 25) |
 | `PURGE_AFTER_EXPORT` | очищать базу после каждого экспорта (`true`/`false`) |
 | `PAYSUPPORT_TEXT` | ответ на `/paysupport` (куда писать по вопросам оплаты) |
+| `ADMIN_CONTACT` | контакт администратора для текста `/help` (например `@admin`, необязательно) |
 | `PLATESH_URL`, `PLATESH_KEY`, `PLATESH_BOT`, `PLATESH_ADMINS` | связь с Platesh. **Не правь руками**: их пишет `connect_platesh.sh` |
 | `PLATESH_PRODUCTS` | какие товары Platesh открывают бота (по умолчанию — любой оплаченный) |
 
@@ -225,5 +226,5 @@ cd /opt/archiver && bash check_paywall.sh ID
 | «Оплата в … сейчас недоступна» | CryptoBot не принимает эту монету: `cd /opt/platesh && ./run.sh check`, потом убери монету ([Platesh SERVER.md, раздел 5](https://github.com/gytfel/Platesh/blob/claude/beautiful-johnson-i6jquz/SERVER.md#5-цены-монеты-товары)) |
 | Оплатил, а доступа нет | `cd /opt/platesh && ./run.sh payments ID` и `./run.sh access ID`. Если оплата есть, а доступа нет: `./run.sh grant ID` |
 | Переписка не сохраняется | Бот подключён в Telegram Business? У владельца есть подписка, или его ID в `OWNER_ID`? |
-| `No space left on device` | Место кончилось: `df -h /`. Освободить: `journalctl --vacuum-size=100M && apt-get clean`. Если растёт `messages.db`, сделай «🧹 Экспорт и очистка» в боте |
+| `No space left on device` | Место кончилось: `df -h /`. Освободить: `journalctl --vacuum-size=100M && apt-get clean`. Если растёт `messages.db`, нажми «📦 Экспорт» в боте |
 | Сервер тормозит, команды зависают | Мало памяти: `free -h`. Файл подкачки — [Platesh SERVER.md, раздел 11](https://github.com/gytfel/Platesh/blob/claude/beautiful-johnson-i6jquz/SERVER.md#11-если-что-то-не-работает) |
