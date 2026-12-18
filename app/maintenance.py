@@ -6,17 +6,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from datetime import datetime, timezone
 
 from aiogram import Bot
 from aiogram.types import FSInputFile
 
-from app.auth import is_authorized_user, notification_targets
+from app.auth import check_group_access, is_authorized_user, notification_targets
 from app.config import Config
 from app.database import Database
-from app.export import build_export
+from app.export import (
+    build_export_parts,
+    cleanup_export_parts,
+    part_caption,
+    part_filename,
+)
+from app.platesh_client import PlateshClient
+from app.utils import human_size
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +30,12 @@ TRIGGER_FRACTION = 0.9      # срабатывать на 90% от лимита
 FAIL_BACKOFF_SEC = 3600.0   # при неудачной попытке — не чаще раза в час
 
 
-def _human(num: int) -> str:
-    size = float(num)
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
-        if size < 1024 or unit == "ГБ":
-            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} ГБ"
-
-
-async def run_maintenance(bot: Bot, db: Database, config: Config) -> None:
+async def run_maintenance(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    platesh: PlateshClient | None = None,
+) -> None:
     """Фоновый цикл: следит за размером БД и запускает авто-выгрузку.
 
     Значения лимита/интервала читаются из config на КАЖДОЙ итерации, поэтому
@@ -56,8 +58,8 @@ async def run_maintenance(bot: Bot, db: Database, config: Config) -> None:
             if time.monotonic() < backoff_until:
                 continue
             logger.info("БД %s ≥ порога %s — запускаю авто-выгрузку.",
-                        _human(db.db_size_bytes()), _human(trigger))
-            if not await _auto_export_all(bot, db, config):
+                        human_size(db.db_size_bytes()), human_size(trigger))
+            if not await _auto_export_all(bot, db, config, platesh):
                 backoff_until = time.monotonic() + FAIL_BACKOFF_SEC
         except asyncio.CancelledError:
             raise
@@ -66,7 +68,12 @@ async def run_maintenance(bot: Bot, db: Database, config: Config) -> None:
             backoff_until = time.monotonic() + FAIL_BACKOFF_SEC
 
 
-async def _auto_export_all(bot: Bot, db: Database, config: Config) -> bool:
+async def _auto_export_all(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    platesh: PlateshClient | None = None,
+) -> bool:
     freed_any = False
     for owner_id in await db.distinct_owners():
         if not await is_authorized_user(owner_id, db, config):
@@ -76,6 +83,12 @@ async def _auto_export_all(bot: Bot, db: Database, config: Config) -> bool:
                 freed_any = True
         except Exception:
             logger.exception("Авто-выгрузка для %s не удалась", owner_id)
+    for chat_id in await db.active_group_ids():
+        try:
+            if await _auto_export_group(bot, db, config, platesh, chat_id):
+                freed_any = True
+        except Exception:
+            logger.exception("Авто-выгрузка группы %s не удалась", chat_id)
     return freed_any
 
 
@@ -97,49 +110,131 @@ async def _auto_export_owner(
 
     exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
     budget = config.export_media_mb * 1024 * 1024
-    path, stats = await build_export(bot, messages, budget)
+    parts, stats = await build_export_parts(
+        bot,
+        messages,
+        budget,
+        max_parts=config.export_max_parts,
+        max_file_bytes=config.export_part_file_bytes(),
+    )
     stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
-
     targets = notification_targets(owner_id, config)
 
-    caption = (
+    base_caption = (
         "🗄 <b>Авто-выгрузка</b>: база подошла к лимиту.\n"
         f"{len(messages)} сообщений, встроено медиа: {stats.embedded}."
     )
-    if stats.notes:
-        caption += "\n\n⚠️ " + " ".join(stats.notes)
+    total_parts = len(parts)
 
     try:
         for chat_id in targets:
-            await bot.send_document(
-                chat_id,
-                FSInputFile(path, filename=f"auto_perepiska_{stamp}.html"),
-                caption=caption[:1024],
-            )
+            for idx, part in enumerate(parts, start=1):
+                await bot.send_document(
+                    chat_id,
+                    FSInputFile(
+                        part.path,
+                        filename=part_filename("auto_perepiska", stamp, idx, total_parts),
+                    ),
+                    caption=part_caption(base_caption, part, idx, total_parts, stats),
+                )
     except Exception as exc:
         logger.warning("Авто-выгрузка: отправка не удалась: %s", exc)
         await _notify(bot, owner_id,
-                      "⚠️ Авто-выгрузка не удалась (файл слишком большой). "
+                      "⚠️ Авто-выгрузка не удалась (ошибка отправки). "
                       "База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
         return False
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        cleanup_export_parts(parts)
 
     # Чистим только если в файл попало ВСЁ (иначе потеряли бы данные).
     if stats.truncated_msgs:
         await _notify(bot, owner_id,
-                      "⚠️ Авто-выгрузка частичная: данных больше, чем влезает в один "
-                      "файл. База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
+                      "⚠️ Авто-выгрузка частичная: данных больше, чем влезает в лимит "
+                      "частей. База НЕ очищена — сделайте «Экспорт и очистку» вручную.")
         return False
 
     count, freed = await db.clear_messages(owner_id, keys=exported_keys)
     await _notify(bot, owner_id,
                   f"🧹 Авто-очистка: выгрузка отправлена, удалено {count} сообщений, "
-                  f"освобождено ~{_human(freed)}. Подключение сохранено, "
+                  f"освобождено ~{human_size(freed)}. Подключение сохранено, "
                   "бот продолжает работать.")
     logger.info("Авто-выгрузка для %s: %s сообщений, освобождено %s",
-                owner_id, count, _human(freed))
+                owner_id, count, human_size(freed))
+    return True
+
+
+async def _auto_export_group(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    platesh: PlateshClient | None,
+    chat_id: int,
+) -> bool:
+    messages = await db.all_group_messages(chat_id)
+    if not messages:
+        return False
+
+    allowed, sponsor_id, _ = await check_group_access(
+        bot, db, config, platesh, chat_id
+    )
+    if not allowed:
+        return False
+
+    target = sponsor_id or chat_id
+    exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
+    budget = config.export_media_mb * 1024 * 1024
+    parts, stats = await build_export_parts(
+        bot,
+        messages,
+        budget,
+        max_parts=config.export_max_parts,
+        max_file_bytes=config.export_part_file_bytes(),
+    )
+    stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
+    base_caption = (
+        "🗄 <b>Авто-выгрузка группы</b>: база подошла к лимиту.\n"
+        f"{len(messages)} сообщений, встроено медиа: {stats.embedded}."
+    )
+    total_parts = len(parts)
+    try:
+        try:
+            for idx, part in enumerate(parts, start=1):
+                await bot.send_document(
+                    target,
+                    FSInputFile(
+                        part.path,
+                        filename=part_filename("auto_group", stamp, idx, total_parts),
+                    ),
+                    caption=part_caption(base_caption, part, idx, total_parts, stats),
+                )
+        except Exception:
+            if target != chat_id:
+                target = chat_id
+                for idx, part in enumerate(parts, start=1):
+                    await bot.send_document(
+                        chat_id,
+                        FSInputFile(
+                            part.path,
+                            filename=part_filename("auto_group", stamp, idx, total_parts),
+                        ),
+                        caption=part_caption(base_caption, part, idx, total_parts, stats),
+                    )
+            else:
+                raise
+    except Exception as exc:
+        logger.warning("Авто-выгрузка группы %s: отправка не удалась: %s", chat_id, exc)
+        return False
+    finally:
+        cleanup_export_parts(parts)
+
+    if stats.truncated_msgs:
+        return False
+
+    count, freed = await db.purge_group_messages(chat_id, keys=exported_keys)
+    await _notify(
+        bot,
+        target,
+        f"🧹 Авто-очистка архива группы: выгрузка отправлена, удалено {count} сообщений, "
+        f"освобождено ~{human_size(freed)}.",
+    )
     return True

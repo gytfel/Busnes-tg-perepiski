@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-from aiogram import Bot, Dispatcher
+from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from app.config import Config, load_config, reload_into
 from app.database import Database
-from app.handlers import business, commands
+from app.handlers import business, commands, groups
 from app.maintenance import run_maintenance
 from app.platesh_client import PlateshClient, PlateshError
 
@@ -71,10 +76,37 @@ def connect_platesh(config: Config) -> PlateshClient | None:
     return platesh
 
 
+class _TrackUserMiddleware(BaseMiddleware):
+    """Запоминает пользователей из личных чатов (в т.ч. до срабатывания пейволла),
+    чтобы при добавлении бота в группу находить подписчиков среди её участников."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        user = getattr(event, "from_user", None)
+        if user is not None and not user.is_bot:
+            if isinstance(event, Message):
+                chat = event.chat
+            elif isinstance(event, CallbackQuery) and event.message:
+                chat = event.message.chat
+            else:
+                chat = None
+            if chat is not None and chat.type == "private":
+                db: Database = data["db"]
+                await db.record_known_user(user.id)
+        return await handler(event, data)
+
+
 def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None) -> Dispatcher:
-    # db и config доступны в хендлерах как аргументы через внедрение зависимостей.
+    # db, config и platesh доступны в хендлерах как аргументы через внедрение зависимостей.
     # MemoryStorage — для FSM (состояние ввода поискового запроса).
-    dp = Dispatcher(storage=MemoryStorage(), db=db, config=config)
+    dp = Dispatcher(storage=MemoryStorage(), db=db, config=config, platesh=platesh)
+    tracker = _TrackUserMiddleware()
+    dp.message.outer_middleware(tracker)
+    dp.callback_query.outer_middleware(tracker)
     if platesh is not None:
         # Раньше остальных роутеров: подтверждение оплат Stars и кнопки «Оплатить»/«Продлить».
         dp.include_router(platesh.router(guard=False))
@@ -91,6 +123,7 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             coin_text=COIN_TEXT,
         )
     dp.include_router(commands.router)
+    dp.include_router(groups.router)
     dp.include_router(business.router)
     return dp
 
@@ -117,14 +150,28 @@ async def main() -> None:
     db = Database(config.db_path)
     await db.init()
 
-    bot = Bot(
-        token=config.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    bot_kwargs: dict[str, Any] = {
+        "token": config.bot_token,
+        "default": DefaultBotProperties(parse_mode=ParseMode.HTML),
+    }
+    if config.telegram_api_url:
+        bot_kwargs["session"] = AiohttpSession(
+            api=TelegramAPIServer.from_base(
+                config.telegram_api_url,
+                is_local=config.telegram_api_local,
+            )
+        )
+        logger.info(
+            "Используется локальный Bot API (%s, is_local=%s)",
+            config.telegram_api_url,
+            config.telegram_api_local,
+        )
+
+    bot = Bot(**bot_kwargs)
 
     dp = build_dispatcher(db, config, platesh)
 
-    # Явно подписываемся на бизнес-апдейты (их нужно перечислить в allowed_updates).
+    # Явно подписываемся на все используемые типы апдейтов (Business, группы, команды).
     allowed_updates = dp.resolve_used_update_types()
     logger.info("Запуск polling. allowed_updates=%s", allowed_updates)
 
@@ -134,7 +181,7 @@ async def main() -> None:
     # Фоновые задачи: авто-выгрузка при приближении БД к лимиту и
     # перечитка .env для применения изменений без перезапуска.
     background = [
-        asyncio.create_task(run_maintenance(bot, db, config)),
+        asyncio.create_task(run_maintenance(bot, db, config, platesh)),
         asyncio.create_task(run_env_reloader(config)),
     ]
 
