@@ -80,6 +80,24 @@ CREATE TABLE IF NOT EXISTS group_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_group_messages_chat ON group_messages(chat_id, date);
+
+CREATE TABLE IF NOT EXISTS chat_exports (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id    INTEGER NOT NULL,
+    chat_id     INTEGER NOT NULL,
+    chat_title  TEXT NOT NULL,
+    file_id     TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    msg_count   INTEGER NOT NULL DEFAULT 0,
+    media_count INTEGER NOT NULL DEFAULT 0,
+    part_index  INTEGER NOT NULL DEFAULT 1,
+    part_total  INTEGER NOT NULL DEFAULT 1,
+    tg_msg_id   INTEGER,
+    exported_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_exports_owner_chat
+    ON chat_exports(owner_id, chat_id, exported_at DESC, id DESC);
 """
 
 
@@ -114,6 +132,34 @@ class ChatSummary:
     media_count: int
     first_date: int
     last_date: int
+
+
+@dataclass(slots=True)
+class ChatExportRecord:
+    id: int
+    owner_id: int
+    chat_id: int
+    chat_title: str
+    file_id: str
+    filename: str
+    msg_count: int
+    media_count: int
+    part_index: int
+    part_total: int
+    tg_msg_id: int | None
+    exported_at: int
+
+
+@dataclass(slots=True)
+class CatalogChat:
+    chat_id: int
+    chat_title: str
+    msg_count: int
+    media_count: int
+    first_date: int
+    last_date: int
+    archive_count: int = 0
+    last_exported_at: int = 0
 
 
 @dataclass(slots=True)
@@ -576,6 +622,242 @@ class Database:
             first_date=int(row["first_date"] or 0),
             last_date=int(row["last_date"] or 0),
         )
+
+    # --- Каталог выгрузок (метаданные без хранения сообщений/медиа) ---------
+    async def record_chat_export(
+        self,
+        *,
+        owner_id: int,
+        chat_id: int,
+        chat_title: str,
+        file_id: str,
+        filename: str,
+        msg_count: int,
+        media_count: int,
+        part_index: int = 1,
+        part_total: int = 1,
+        tg_msg_id: int | None = None,
+        exported_at: int | None = None,
+    ) -> None:
+        """Сохраняет ссылку (file_id) на отправленный HTML-файл чата в Telegram."""
+        assert self._db is not None
+        ts = int(time.time()) if exported_at is None else exported_at
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO chat_exports
+                    (owner_id, chat_id, chat_title, file_id, filename,
+                     msg_count, media_count, part_index, part_total, tg_msg_id, exported_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    owner_id,
+                    chat_id,
+                    chat_title,
+                    file_id,
+                    filename,
+                    msg_count,
+                    media_count,
+                    part_index,
+                    part_total,
+                    tg_msg_id,
+                    ts,
+                ),
+            )
+            await self._db.commit()
+
+    @staticmethod
+    def _row_to_chat_export(row: aiosqlite.Row) -> ChatExportRecord:
+        return ChatExportRecord(
+            id=int(row["id"]),
+            owner_id=int(row["owner_id"]),
+            chat_id=int(row["chat_id"]),
+            chat_title=str(row["chat_title"]),
+            file_id=str(row["file_id"]),
+            filename=str(row["filename"]),
+            msg_count=int(row["msg_count"] or 0),
+            media_count=int(row["media_count"] or 0),
+            part_index=int(row["part_index"] or 1),
+            part_total=int(row["part_total"] or 1),
+            tg_msg_id=int(row["tg_msg_id"]) if row["tg_msg_id"] is not None else None,
+            exported_at=int(row["exported_at"] or 0),
+        )
+
+    async def list_chat_exports(
+        self, owner_id: int, chat_id: int, *, limit: int = 6, offset: int = 0
+    ) -> tuple[list[ChatExportRecord], int]:
+        """Выгрузки одного чата (свежие сверху) и их общее число."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT COUNT(*) AS c FROM chat_exports WHERE owner_id = ? AND chat_id = ?",
+                (owner_id, chat_id),
+            )
+            total = int((await cur.fetchone())["c"])
+            cur = await self._db.execute(
+                """
+                SELECT * FROM chat_exports
+                WHERE owner_id = ? AND chat_id = ?
+                ORDER BY exported_at DESC, part_index ASC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, chat_id, limit, offset),
+            )
+            rows = await cur.fetchall()
+        return [self._row_to_chat_export(r) for r in rows], total
+
+    async def get_chat_export(self, owner_id: int, export_id: int) -> ChatExportRecord | None:
+        """Одна запись каталога выгрузок строго в пределах owner_id."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT * FROM chat_exports WHERE id = ? AND owner_id = ?",
+                (export_id, owner_id),
+            )
+            row = await cur.fetchone()
+        return self._row_to_chat_export(row) if row is not None else None
+
+    async def _build_catalog_chat_unlocked(
+        self, owner_id: int, chat_id: int
+    ) -> CatalogChat | None:
+        assert self._db is not None
+        cur = await self._db.execute(
+            """
+            SELECT
+                COUNT(*) AS msg_count,
+                SUM(CASE WHEN media_type IS NOT NULL THEN 1 ELSE 0 END) AS media_count,
+                MIN(date) AS first_date,
+                MAX(date) AS last_date
+            FROM messages
+            WHERE chat_id = ?
+              AND connection_id IN (
+                  SELECT connection_id FROM connections WHERE owner_id = ?
+              )
+            """,
+            (chat_id, owner_id),
+        )
+        m_row = await cur.fetchone()
+        msg_count = int(m_row["msg_count"] or 0) if m_row else 0
+        media_count = int(m_row["media_count"] or 0) if m_row else 0
+        first_date = int(m_row["first_date"] or 0) if m_row else 0
+        last_date = int(m_row["last_date"] or 0) if m_row else 0
+
+        live_title = ""
+        if msg_count > 0:
+            t_cur = await self._db.execute(
+                """
+                SELECT chat_title FROM messages
+                WHERE chat_id = ?
+                  AND connection_id IN (
+                      SELECT connection_id FROM connections WHERE owner_id = ?
+                  )
+                  AND chat_title IS NOT NULL AND chat_title != ''
+                ORDER BY date DESC, message_id DESC
+                LIMIT 1
+                """,
+                (chat_id, owner_id),
+            )
+            t_row = await t_cur.fetchone()
+            if t_row is not None:
+                live_title = str(t_row["chat_title"])
+
+        cur = await self._db.execute(
+            """
+            SELECT COUNT(*) AS cnt, MAX(exported_at) AS last_ts
+            FROM chat_exports
+            WHERE owner_id = ? AND chat_id = ?
+            """,
+            (owner_id, chat_id),
+        )
+        a_row = await cur.fetchone()
+        archive_count = int(a_row["cnt"] or 0) if a_row else 0
+        last_exported_at = int(a_row["last_ts"] or 0) if a_row else 0
+
+        if msg_count == 0 and archive_count == 0:
+            return None
+
+        archive_title = ""
+        if archive_count > 0:
+            at_cur = await self._db.execute(
+                """
+                SELECT chat_title FROM chat_exports
+                WHERE owner_id = ? AND chat_id = ?
+                  AND chat_title IS NOT NULL AND chat_title != ''
+                ORDER BY exported_at DESC, id DESC
+                LIMIT 1
+                """,
+                (owner_id, chat_id),
+            )
+            at_row = await at_cur.fetchone()
+            if at_row is not None:
+                archive_title = str(at_row["chat_title"])
+
+        return CatalogChat(
+            chat_id=chat_id,
+            chat_title=live_title or archive_title or str(chat_id),
+            msg_count=msg_count,
+            media_count=media_count,
+            first_date=first_date,
+            last_date=last_date,
+            archive_count=archive_count,
+            last_exported_at=last_exported_at,
+        )
+
+    async def list_catalog_chats(
+        self, owner_id: int, *, limit: int = 8, offset: int = 0
+    ) -> tuple[list[CatalogChat], int]:
+        """Объединённый список чатов: невыгруженные сообщения на сервере + выгрузки в Telegram."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT COUNT(DISTINCT chat_id) AS c FROM (
+                    SELECT chat_id FROM messages
+                    WHERE connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                    UNION
+                    SELECT chat_id FROM chat_exports WHERE owner_id = ?
+                )
+                """,
+                (owner_id, owner_id),
+            )
+            total = int((await cur.fetchone())["c"])
+            cur = await self._db.execute(
+                """
+                SELECT u.chat_id, MAX(u.last_activity) AS last_activity
+                FROM (
+                    SELECT chat_id, MAX(date) AS last_activity
+                    FROM messages
+                    WHERE connection_id IN (
+                        SELECT connection_id FROM connections WHERE owner_id = ?
+                    )
+                    GROUP BY chat_id
+                    UNION ALL
+                    SELECT chat_id, MAX(exported_at) AS last_activity
+                    FROM chat_exports
+                    WHERE owner_id = ?
+                    GROUP BY chat_id
+                ) u
+                GROUP BY u.chat_id
+                ORDER BY last_activity DESC, u.chat_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, owner_id, limit, offset),
+            )
+            chat_ids = [int(r["chat_id"]) for r in await cur.fetchall()]
+            items: list[CatalogChat] = []
+            for cid in chat_ids:
+                item = await self._build_catalog_chat_unlocked(owner_id, cid)
+                if item is not None:
+                    items.append(item)
+        return items, total
+
+    async def get_catalog_chat(self, owner_id: int, chat_id: int) -> CatalogChat | None:
+        """Сводка по диалогу (живые сообщения на сервере + архивные выгрузки в Telegram)."""
+        assert self._db is not None
+        async with self._lock:
+            return await self._build_catalog_chat_unlocked(owner_id, chat_id)
 
     async def all_messages(self, owner_id: int) -> list[StoredMessage]:
         """Все сохранённые сообщения владельца для экспорта (по чату, затем по времени)."""
