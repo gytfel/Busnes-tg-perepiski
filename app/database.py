@@ -454,8 +454,24 @@ class Database:
             rows = await cur.fetchall()
         return [self._row_to_message(r) for r in rows]
 
+    async def count_chats(self, owner_id: int) -> int:
+        """Число различных сохранённых диалогов владельца."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT COUNT(DISTINCT chat_id) AS c FROM messages
+                WHERE connection_id IN (
+                    SELECT connection_id FROM connections WHERE owner_id = ?
+                )
+                """,
+                (owner_id,),
+            )
+            row = await cur.fetchone()
+        return int(row["c"]) if row else 0
+
     async def list_chats(
-        self, owner_id: int, *, limit: int = 8, offset: int = 0
+        self, owner_id: int, *, limit: int | None = 8, offset: int = 0
     ) -> tuple[list[ChatSummary], int]:
         """Список сохранённых диалогов владельца (от свежих к старым) и их общее число."""
         assert self._db is not None
@@ -470,8 +486,7 @@ class Database:
                 (owner_id,),
             )
             total = int((await cur.fetchone())["c"])
-            cur = await self._db.execute(
-                """
+            sql = """
                 SELECT
                     m.chat_id,
                     (
@@ -494,10 +509,14 @@ class Database:
                 )
                 GROUP BY m.chat_id
                 ORDER BY last_date DESC, m.chat_id ASC
-                LIMIT ? OFFSET ?
-                """,
-                (owner_id, owner_id, limit, offset),
-            )
+                """
+            params: tuple[int, ...]
+            if limit is not None:
+                sql += "LIMIT ? OFFSET ?"
+                params = (owner_id, owner_id, limit, offset)
+            else:
+                params = (owner_id, owner_id)
+            cur = await self._db.execute(sql, params)
             rows = await cur.fetchall()
         items = [
             ChatSummary(
@@ -593,6 +612,7 @@ class Database:
         keys: list[tuple[str, int, int]] | None = None,
         *,
         drop_empty_connections: bool = False,
+        vacuum: bool = True,
     ) -> tuple[int, int, int]:
         """Удаляет сообщения только указанного owner_id (и опционально его подключения).
 
@@ -723,10 +743,61 @@ class Database:
             if should_sweep:
                 sweep_media_dir(owner_conn_ids, include_unprefixed=include_unprefixed)
 
-            await self._try_vacuum()
+            if vacuum:
+                await self._try_vacuum()
             size_after = self.db_size_bytes()
 
         return deleted_msgs, deleted_conns, max(0, size_before - size_after)
+
+    async def cleanup_empty_owner_after_export(self, owner_id: int) -> tuple[int, int]:
+        """После пакетной очистки чатов: удаляет подключения, если сообщений не осталось, и сжимает БД.
+
+        Возвращает (удалено подключений, освобождено байт от VACUUM).
+        """
+        assert self._db is not None
+        size_before = self.db_size_bytes()
+        deleted_conns = 0
+        owner_conn_ids: list[str] = []
+        should_sweep = False
+        include_unprefixed = False
+
+        async with self._lock:
+            cur = await self._db.execute(
+                "SELECT connection_id FROM connections WHERE owner_id = ?",
+                (owner_id,),
+            )
+            owner_conn_ids = [r["connection_id"] for r in await cur.fetchall()]
+            cur = await self._db.execute(
+                """
+                SELECT COUNT(*) AS c FROM messages
+                WHERE connection_id IN (
+                    SELECT connection_id FROM connections WHERE owner_id = ?
+                )
+                """,
+                (owner_id,),
+            )
+            remaining = int((await cur.fetchone())["c"])
+            if remaining == 0:
+                cur = await self._db.execute(
+                    "DELETE FROM connections WHERE owner_id = ?",
+                    (owner_id,),
+                )
+                deleted_conns = cur.rowcount if cur.rowcount >= 0 else 0
+                cur = await self._db.execute(
+                    "SELECT COUNT(DISTINCT owner_id) AS c FROM connections WHERE owner_id != ?",
+                    (owner_id,),
+                )
+                other_owners = int((await cur.fetchone())["c"])
+                should_sweep = True
+                include_unprefixed = other_owners == 0
+                await self._db.commit()
+
+            if should_sweep:
+                sweep_media_dir(owner_conn_ids, include_unprefixed=include_unprefixed)
+            await self._try_vacuum()
+            size_after = self.db_size_bytes()
+
+        return deleted_conns, max(0, size_before - size_after)
 
     async def _filter_unreferenced_media(self, candidate_paths: list[str]) -> list[str]:
         """Возвращает только те пути, на которые больше нет ссылок в БД."""
