@@ -107,6 +107,16 @@ class ConnectionOwner:
 
 
 @dataclass(slots=True)
+class ChatSummary:
+    chat_id: int
+    chat_title: str
+    msg_count: int
+    media_count: int
+    first_date: int
+    last_date: int
+
+
+@dataclass(slots=True)
 class GroupRecord:
     chat_id: int
     title: str | None
@@ -443,6 +453,110 @@ class Database:
             )
             rows = await cur.fetchall()
         return [self._row_to_message(r) for r in rows]
+
+    async def list_chats(
+        self, owner_id: int, *, limit: int = 8, offset: int = 0
+    ) -> tuple[list[ChatSummary], int]:
+        """Список сохранённых диалогов владельца (от свежих к старым) и их общее число."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT COUNT(DISTINCT chat_id) AS c FROM messages
+                WHERE connection_id IN (
+                    SELECT connection_id FROM connections WHERE owner_id = ?
+                )
+                """,
+                (owner_id,),
+            )
+            total = int((await cur.fetchone())["c"])
+            cur = await self._db.execute(
+                """
+                SELECT
+                    m.chat_id,
+                    (
+                        SELECT m2.chat_title FROM messages m2
+                        WHERE m2.chat_id = m.chat_id
+                          AND m2.connection_id IN (
+                              SELECT connection_id FROM connections WHERE owner_id = ?
+                          )
+                          AND m2.chat_title IS NOT NULL AND m2.chat_title != ''
+                        ORDER BY m2.date DESC, m2.message_id DESC
+                        LIMIT 1
+                    ) AS title,
+                    COUNT(*) AS msg_count,
+                    SUM(CASE WHEN m.media_type IS NOT NULL THEN 1 ELSE 0 END) AS media_count,
+                    MIN(m.date) AS first_date,
+                    MAX(m.date) AS last_date
+                FROM messages m
+                WHERE m.connection_id IN (
+                    SELECT connection_id FROM connections WHERE owner_id = ?
+                )
+                GROUP BY m.chat_id
+                ORDER BY last_date DESC, m.chat_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, owner_id, limit, offset),
+            )
+            rows = await cur.fetchall()
+        items = [
+            ChatSummary(
+                chat_id=int(r["chat_id"]),
+                chat_title=str(r["title"] or r["chat_id"]),
+                msg_count=int(r["msg_count"]),
+                media_count=int(r["media_count"] or 0),
+                first_date=int(r["first_date"] or 0),
+                last_date=int(r["last_date"] or 0),
+            )
+            for r in rows
+        ]
+        return items, total
+
+    async def get_chat_summary(self, owner_id: int, chat_id: int) -> ChatSummary | None:
+        """Сводка по одному сохранённому диалогу владельца (None, если сообщений нет)."""
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                SELECT
+                    COUNT(*) AS msg_count,
+                    SUM(CASE WHEN media_type IS NOT NULL THEN 1 ELSE 0 END) AS media_count,
+                    MIN(date) AS first_date,
+                    MAX(date) AS last_date
+                FROM messages
+                WHERE chat_id = ?
+                  AND connection_id IN (
+                      SELECT connection_id FROM connections WHERE owner_id = ?
+                  )
+                """,
+                (chat_id, owner_id),
+            )
+            row = await cur.fetchone()
+            if row is None or int(row["msg_count"] or 0) == 0:
+                return None
+            t_cur = await self._db.execute(
+                """
+                SELECT chat_title FROM messages
+                WHERE chat_id = ?
+                  AND connection_id IN (
+                      SELECT connection_id FROM connections WHERE owner_id = ?
+                  )
+                  AND chat_title IS NOT NULL AND chat_title != ''
+                ORDER BY date DESC, message_id DESC
+                LIMIT 1
+                """,
+                (chat_id, owner_id),
+            )
+            t_row = await t_cur.fetchone()
+        title = str(t_row["chat_title"]) if t_row else str(chat_id)
+        return ChatSummary(
+            chat_id=chat_id,
+            chat_title=title,
+            msg_count=int(row["msg_count"]),
+            media_count=int(row["media_count"] or 0),
+            first_date=int(row["first_date"] or 0),
+            last_date=int(row["last_date"] or 0),
+        )
 
     async def all_messages(self, owner_id: int) -> list[StoredMessage]:
         """Все сохранённые сообщения владельца для экспорта (по чату, затем по времени)."""
