@@ -369,7 +369,6 @@ async def _send_chat_export(
     Вызывается при массовом удалении, пока копии ещё есть в базе.
     """
     messages = await db.chat_messages(owner_id, chat_id)
-    logger.info("DIAG del_export: chat=%s db_msgs=%s", chat_id, len(messages))
     if not messages:
         return
     budget = config.export_media_mb * 1024 * 1024
@@ -451,13 +450,6 @@ async def on_deleted_business_messages(
     event: BusinessMessagesDeleted, bot: Bot, db: Database, config: Config
 ) -> None:
     """Удаление сообщений: копим пачки одного чата на короткое окно, затем разбираем."""
-    logger.info(
-        "DIAG del_in: chat=%s count=%s first=%s last=%s",
-        event.chat.id,
-        len(event.message_ids),
-        event.message_ids[:5],
-        event.message_ids[-5:],
-    )
     key = (event.business_connection_id, event.chat.id)
     entry = _pending_deletes.get(key)
     if entry is None:
@@ -489,19 +481,10 @@ async def _process_deletes(
     """Присылает владельцу сохранённые копии удалённых сообщений (или сводку)."""
     owner = await _ensure_owner(bot, db, config, event.business_connection_id)
     if owner is None:
-        logger.info("DIAG del_skip: owner=None chat=%s count=%s", event.chat.id, len(event.message_ids))
         logger.info("Удаление в неизвестном или неавторизованном подключении %s", event.business_connection_id)
         return
 
     targets = notification_targets(owner.owner_id, config)
-    logger.info(
-        "DIAG del_process: chat=%s count=%s threshold=%s notify_own=%s targets=%s",
-        event.chat.id,
-        len(event.message_ids),
-        config.bulk_delete_threshold,
-        config.notify_own_deletions,
-        len(targets),
-    )
 
     # Массовое удаление (очистка/удаление всей переписки у обоих) — одно
     # сводное уведомление вместо потока отдельных.
@@ -517,11 +500,6 @@ async def _process_deletes(
                 for mid in event.message_ids[:20]
             ]
             if sample and all(m is not None and m.outgoing for m in sample):
-                logger.info(
-                    "DIAG del_skip: own_bulk chat=%s sample_len=%s",
-                    event.chat.id,
-                    len(sample),
-                )
                 return
         await _notify_bulk_delete(bot, db, config, event, owner.owner_id, targets)
         return
