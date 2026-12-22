@@ -6,7 +6,6 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any
 
 from aiogram import Bot, Router
 from aiogram.types import BusinessConnection, BusinessMessagesDeleted, FSInputFile, Message
@@ -48,9 +47,13 @@ _DELETE_WINDOW = 3.0
 _pending_deletes: dict[tuple[str, int], dict] = {}
 _background_tasks: set[asyncio.Task] = set()
 
-# Стикеры, голосовые, кружки и фото сохраняем, но не присылаем сообщениями:
-# бот не отличает одноразовое фото от обычного, поэтому их забирают через «📤 Экспорт».
+# Стикеры, обычные голосовые, кружки и фото сохраняем в базу/экспорт, но не
+# дублируем сразу при получении (исчезающие из ответа шлём сразу отдельно).
 _NO_IMMEDIATE_NOTIFY = {"sticker", "voice", "video_note", "photo"}
+
+# Типы вложений, которые Telegram скрывает при обычной доставке и отдаёт в
+# reply_to_message с has_protected_content=True (одноразовые/исчезающие).
+_EPHEMERAL_REPLY_MEDIA = {"voice", "video_note", "photo", "video"}
 
 
 def _edit_too_frequent(chat_id: int, message_id: int) -> bool:
@@ -80,46 +83,6 @@ def _fmt_date(ts: int) -> str:
         return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
     except Exception:
         return "—"
-
-
-def _diag_msg_fields(msg: Message) -> dict[str, Any]:
-    """Временная диагностика метаданных сообщения (без текста, имён и raw file_id)."""
-    fields_set = sorted(getattr(msg, "model_fields_set", ()) or ())
-    extra = getattr(msg, "model_extra", None) or {}
-    info: dict[str, Any] = {
-        "protected": getattr(msg, "has_protected_content", None),
-        "spoiler": getattr(msg, "has_media_spoiler", None),
-        "fields": fields_set,
-    }
-    if extra:
-        info["extra_keys"] = sorted(extra.keys())
-        info["extra"] = {
-            k: v for k, v in extra.items() if isinstance(v, (bool, int, float, type(None)))
-        }
-    voice = getattr(msg, "voice", None)
-    if voice is not None:
-        v_extra = getattr(voice, "model_extra", None) or {}
-        info["voice"] = {
-            "dur": getattr(voice, "duration", None),
-            "mime": getattr(voice, "mime_type", None),
-            "size": getattr(voice, "file_size", None),
-            "has_fid": bool(getattr(voice, "file_id", None)),
-            "fields": sorted(getattr(voice, "model_fields_set", ()) or ()),
-        }
-        if v_extra:
-            info["voice"]["extra_keys"] = sorted(v_extra.keys())
-    video_note = getattr(msg, "video_note", None)
-    if video_note is not None:
-        vn_extra = getattr(video_note, "model_extra", None) or {}
-        info["video_note"] = {
-            "dur": getattr(video_note, "duration", None),
-            "size": getattr(video_note, "file_size", None),
-            "has_fid": bool(getattr(video_note, "file_id", None)),
-            "fields": sorted(getattr(video_note, "model_fields_set", ()) or ()),
-        }
-        if vn_extra:
-            info["video_note"]["extra_keys"] = sorted(vn_extra.keys())
-    return info
 
 
 @router.business_connection()
@@ -284,75 +247,40 @@ async def on_business_message(
         logger.exception("Ошибка сохранения business_message: %s", exc)
         return
 
-    # Временная диагностика: чем отличаются обычные и исчезающие voice/video_note.
-    if stored.media_type in {"voice", "video_note"} or (
-        stored.media_type is None and stored.text is None
-    ):
-        try:
-            logger.info(
-                "DIAG voice_in: chat=%s msg=%s out=%s media=%s meta=%s",
-                message.chat.id,
-                message.message_id,
-                stored.outgoing,
-                stored.media_type,
-                _diag_msg_fields(message),
-            )
-        except Exception as exc:
-            logger.warning("DIAG voice_in error: %s", exc)
-
-    # Ответ на сообщение с вложением: Telegram присылает исходное сообщение
-    # в reply_to_message. Сохраняем его медиа, если копии ещё не было.
+    # Ответ на исчезающее/одноразовое вложение: Telegram не присылает его при
+    # обычной доставке, но отдаёт в reply_to_message с has_protected_content=True.
+    # Сохраняем такое вложение в БД/на диск (для экспорта) и сразу шлём в бота.
     rep = message.reply_to_message
     rep_media = extract_media(rep)[0] if rep is not None else None
-    if rep is not None and (
-        rep_media in {"voice", "video_note"}
-        or (rep_media is None and extract_message_text(rep) is None)
-    ):
-        try:
-            rep_existing = await db.get_message(
-                conn_id, rep.chat.id, rep.message_id, owner_id=owner.owner_id
-            )
-            age_sec = (
-                int(message.date.timestamp() - rep.date.timestamp())
-                if message.date and rep.date
-                else None
-            )
-            logger.info(
-                "DIAG voice_reply: chat=%s msg=%s out=%s rep=%s rep_media=%s "
-                "age_sec=%s in_db=%s has_path=%s meta=%s",
-                message.chat.id,
-                message.message_id,
-                stored.outgoing,
-                rep.message_id,
-                rep_media,
-                age_sec,
-                rep_existing is not None,
-                bool(rep_existing and rep_existing.media_path),
-                _diag_msg_fields(rep),
-            )
-        except Exception as exc:
-            logger.warning("DIAG voice_reply error: %s", exc)
-    if rep is not None and rep_media:
+    is_ephemeral_reply = (
+        rep is not None
+        and rep_media in _EPHEMERAL_REPLY_MEDIA
+        and bool(getattr(rep, "has_protected_content", False))
+    )
+    if is_ephemeral_reply and rep is not None:
         try:
             existing = await db.get_message(
                 conn_id, rep.chat.id, rep.message_id, owner_id=owner.owner_id
             )
-            need_notify = existing is None or not existing.media_path
-            if need_notify:
+            if existing is None:
                 replied = await _store(rep, db, bot, connection_id=conn_id)
                 if replied.media_path:
-                    logger.info("Сохранено вложение из ответа: chat=%s msg=%s",
-                                replied.chat_id, replied.message_id)
+                    logger.info(
+                        "Сохранено исчезающее вложение из ответа (%s): chat=%s msg=%s",
+                        rep_media, replied.chat_id, replied.message_id,
+                    )
                 else:
-                    logger.warning("Вложение из ответа не скачалось: chat=%s msg=%s",
-                                   replied.chat_id, replied.message_id)
-                if forward_media_now() and rep_media not in _NO_IMMEDIATE_NOTIFY:
+                    logger.warning(
+                        "Исчезающее вложение из ответа не скачалось (%s): chat=%s msg=%s",
+                        rep_media, replied.chat_id, replied.message_id,
+                    )
+                if forward_media_now():
                     await _notify_media(
                         bot, config, owner.owner_id, replied,
-                        "📎 <b>Сохранено вложение, на которое вы ответили</b>",
+                        "📎 <b>Сохранено исчезающее вложение (из ответа)</b>",
                     )
         except Exception as exc:
-            logger.exception("Ошибка сохранения вложения из ответа: %s", exc)
+            logger.exception("Ошибка сохранения исчезающего вложения из ответа: %s", exc)
 
     # Входящее медиа присылаем владельцу сразу, не дожидаясь удаления.
     # Свои отправления не дублируем.
