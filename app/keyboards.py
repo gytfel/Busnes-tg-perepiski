@@ -26,6 +26,8 @@ CB_GRP_CANCEL_PREFIX = "grp:cancel_clear:"
 
 CB_CHATS_PAGE_PREFIX = "chats:p:"
 CB_CHATS_VIEW_PREFIX = "chats:v:"
+CB_CHATS_ARCH_PAGE_PREFIX = "chats:a:"
+CB_CHATS_FILE_PREFIX = "chats:f:"
 CB_CHATS_ASK_CLEAR_PREFIX = "chats:c:"
 CB_CHATS_CONFIRM_CLEAR_PREFIX = "chats:y:"
 CB_CHATS_NOOP = "chats:noop"
@@ -45,19 +47,25 @@ def main_menu() -> ReplyKeyboardMarkup:
 
 
 def chats_list_menu(
-    chats: list[tuple[int, str, int]],
+    chats: list[tuple[int, str, int, int]],
     page: int,
     total_pages: int,
 ) -> InlineKeyboardMarkup:
-    """Список сохранённых диалогов: (chat_id, title, msg_count) с постраничной навигацией."""
+    """Список диалогов: (chat_id, title, msg_count, archive_count) с навигацией."""
     rows: list[list[InlineKeyboardButton]] = []
-    for chat_id, title, msg_count in chats:
+    for chat_id, title, msg_count, archive_count in chats:
         clean_title = " ".join(title.split()) or str(chat_id)
-        if len(clean_title) > 28:
-            clean_title = clean_title[:27].rstrip() + "…"
+        if len(clean_title) > 24:
+            clean_title = clean_title[:23].rstrip() + "…"
+        if msg_count > 0 and archive_count > 0:
+            label = f"💬 {clean_title} · {msg_count} нов. · 📦 {archive_count}"
+        elif msg_count > 0:
+            label = f"💬 {clean_title} · {msg_count} сообщ."
+        else:
+            label = f"📦 {clean_title} · архив ({archive_count})"
         rows.append([
             InlineKeyboardButton(
-                text=f"💬 {clean_title} · {msg_count} сообщ.",
+                text=label,
                 callback_data=f"{CB_CHATS_VIEW_PREFIX}{chat_id}:{page}",
             )
         ])
@@ -84,24 +92,61 @@ def chats_list_menu(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def chat_card_menu(chat_id: int, page: int) -> InlineKeyboardMarkup:
-    """Кнопки карточки одного диалога (выгрузка с очисткой и возврат к списку)."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
+def chat_card_menu(
+    chat_id: int,
+    page: int,
+    *,
+    has_live: bool = True,
+    exports: list[tuple[int, str]] | None = None,
+    arch_page: int = 0,
+    arch_total_pages: int = 1,
+) -> InlineKeyboardMarkup:
+    """Кнопки карточки диалога: архивные файлы из Telegram, выгрузка с очисткой и возврат."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for export_id, btn_label in exports or []:
+        rows.append([
+            InlineKeyboardButton(
+                text=btn_label,
+                callback_data=f"{CB_CHATS_FILE_PREFIX}{export_id}",
+            )
+        ])
+    if arch_total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if arch_page > 0:
+            nav.append(
                 InlineKeyboardButton(
-                    text="🧹 Выгрузить и очистить чат",
-                    callback_data=f"{CB_CHATS_ASK_CLEAR_PREFIX}{chat_id}:{page}",
+                    text="⬅️",
+                    callback_data=f"{CB_CHATS_ARCH_PAGE_PREFIX}{chat_id}:{arch_page - 1}:{page}",
                 )
-            ],
-            [
+            )
+        nav.append(
+            InlineKeyboardButton(
+                text=f"Архив {arch_page + 1}/{arch_total_pages}",
+                callback_data=CB_CHATS_NOOP,
+            )
+        )
+        if arch_page + 1 < arch_total_pages:
+            nav.append(
                 InlineKeyboardButton(
-                    text="⬅️ К списку",
-                    callback_data=f"{CB_CHATS_PAGE_PREFIX}{page}",
+                    text="➡️",
+                    callback_data=f"{CB_CHATS_ARCH_PAGE_PREFIX}{chat_id}:{arch_page + 1}:{page}",
                 )
-            ],
-        ]
-    )
+            )
+        rows.append(nav)
+    if has_live:
+        rows.append([
+            InlineKeyboardButton(
+                text="🧹 Выгрузить и очистить чат",
+                callback_data=f"{CB_CHATS_ASK_CLEAR_PREFIX}{chat_id}:{page}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            text="⬅️ К списку",
+            callback_data=f"{CB_CHATS_PAGE_PREFIX}{page}",
+        )
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def confirm_chat_clear_menu(chat_id: int, page: int) -> InlineKeyboardMarkup:
