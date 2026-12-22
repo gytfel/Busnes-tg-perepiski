@@ -19,6 +19,7 @@ BTN_CANCEL = "❌ Отмена"
 BTN_LEGACY_EXPORT_CLEAR = "🧹 Экспорт и очистка"
 
 CB_CONFIRM_EXPORT_CLEAR = "cmd:confirm_export_clear"
+CB_CONFIRM_EXPORT_BY_CHAT = "cmd:confirm_export_by_chat"
 CB_CANCEL_EXPORT_CLEAR = "cmd:cancel_export_clear"
 CB_GRP_CONFIRM_PREFIX = "grp:confirm_clear:"
 CB_GRP_CANCEL_PREFIX = "grp:cancel_clear:"
@@ -117,6 +118,32 @@ def cancel_menu() -> ReplyKeyboardMarkup:
         keyboard=[[KeyboardButton(text=BTN_CANCEL)]],
         resize_keyboard=True,
         input_field_placeholder="Введите текст для поиска…",
+    )
+
+
+def export_mode_menu() -> InlineKeyboardMarkup:
+    """Выбор формата экспорта с очисткой: одним файлом или по файлу на чат."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📄 Одним файлом",
+                    callback_data=CB_CONFIRM_EXPORT_CLEAR,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗂 По файлу на чат",
+                    callback_data=CB_CONFIRM_EXPORT_BY_CHAT,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data=CB_CANCEL_EXPORT_CLEAR,
+                )
+            ],
+        ]
     )
 
 
