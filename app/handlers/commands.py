@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -90,8 +91,8 @@ def build_help_text(admin_contact: str = "") -> str:
         "🔍 <b>Поиск</b> — найти сообщение по тексту (нажмите и введите слово)\n"
         "💬 <b>Чаты</b> — список сохранённых диалогов: выгрузить и очистить конкретный чат "
         "(даже если он удалён в Telegram)\n"
-        "📦 <b>Экспорт</b> — выгрузить всю переписку в HTML-файл и затем <b>стереть</b> "
-        "сохранённое с сервера (после подтверждения и успешной отправки файла)\n\n"
+        "📦 <b>Экспорт</b> — выгрузить всю переписку в HTML (одним файлом или отдельным "
+        "файлом на каждый чат) и затем <b>стереть</b> отправленное с сервера\n\n"
         "Те же действия есть и командами: /status, /search, /chats, /export_clear.\n\n"
         f"{admin_support_note(admin_contact)}\n\n"
         "⚠️ Бот работает только с аккаунтом, который сам его подключил, и обрабатывает "
@@ -179,12 +180,16 @@ async def _request_export_clear(message: Message, db: Database) -> None:
             reply_markup=kb.main_menu(),
         )
         return
+    chats_total = await db.count_chats(message.from_user.id)
     await message.answer(
         "⚠️ <b>Подтверждение экспорта и очистки</b>\n\n"
-        f"После отправки файла все ваши сохранённые сообщения (<b>{total}</b>), "
-        "локальные копии вложений и запись о подключении будут удалены с сервера.\n\n"
-        "Продолжить?",
-        reply_markup=kb.confirm_export_clear_menu(),
+        f"Сохранено чатов: <b>{chats_total}</b>, сообщений: <b>{total}</b>.\n\n"
+        "Выберите формат выгрузки:\n"
+        "• <b>Одним файлом</b> — вся переписка вместе (или частями)\n"
+        "• <b>По файлу на чат</b> — отдельный HTML-файл на каждого собеседника\n\n"
+        "После успешной отправки файлы останутся в Telegram, а отправленные "
+        "сообщения и локальные копии вложений будут удалены с сервера.",
+        reply_markup=kb.export_mode_menu(),
     )
 
 
@@ -259,6 +264,189 @@ async def _show_chats(message: Message, db: Database) -> None:
     await message.answer(text, reply_markup=markup or kb.main_menu())
 
 
+def _safe_chat_prefix(label: str) -> str:
+    safe_name = re.sub(r"[^\w.-]+", "_", label)[:40].strip("_") or "chat"
+    return f"perepiska_{safe_name}"
+
+
+def _format_chat_list(names: list[str], limit: int = 10) -> str:
+    shown = ", ".join(esc_limit(name, 50) for name in names[:limit])
+    if len(names) > limit:
+        shown += f" и ещё {len(names) - limit}"
+    return shown
+
+
+async def _send_document_with_retry(
+    reply_target: Message, part_path: str, filename: str, caption: str
+) -> None:
+    for attempt in range(3):
+        try:
+            document = FSInputFile(part_path, filename=filename)
+            await reply_target.answer_document(document, caption=caption)
+            return
+        except TelegramRetryAfter as exc:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(exc.retry_after + 1)
+
+
+async def _do_export_by_chat(
+    reply_target: Message,
+    db: Database,
+    bot: Bot,
+    config: Config,
+    owner_id: int,
+) -> None:
+    if owner_id in _active_exports:
+        await reply_target.answer(
+            "⏳ Экспорт уже готовится — дождитесь завершения.",
+            reply_markup=kb.main_menu(),
+        )
+        return
+
+    _active_exports.add(owner_id)
+    try:
+        chats, total_chats = await db.list_chats(owner_id, limit=None)
+        if not chats:
+            await reply_target.answer(
+                "Пока нечего экспортировать — сохранённых сообщений нет.",
+                reply_markup=kb.main_menu(),
+            )
+            return
+
+        await reply_target.answer(
+            f"⏳ Готовлю экспорт по чатам ({total_chats}) и скачиваю медиа — это может занять время…"
+        )
+        stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
+        budget = config.export_media_mb * 1024 * 1024
+        size_before = db.db_size_bytes()
+
+        ok_chats = 0
+        ok_msgs = 0
+        failed_chats: list[str] = []
+        truncated_chats: list[str] = []
+
+        for idx_chat, chat in enumerate(chats):
+            if idx_chat > 0:
+                await asyncio.sleep(0.35)
+
+            messages = await db.chat_messages(owner_id, chat.chat_id)
+            if not messages:
+                continue
+            exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
+            label = chat.chat_title or messages[-1].chat_title or str(chat.chat_id)
+
+            parts = []
+            try:
+                parts, stats = await build_export_parts(
+                    bot,
+                    messages,
+                    budget,
+                    max_parts=config.export_max_parts,
+                    max_file_bytes=config.export_part_file_bytes(),
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Ошибка формирования экспорта чата %s для %s: %s",
+                    chat.chat_id,
+                    owner_id,
+                    exc,
+                )
+                failed_chats.append(label)
+                continue
+
+            file_prefix = _safe_chat_prefix(label)
+            base_caption = (
+                f"📦 Чат «{esc_limit(label, 120)}»: {len(messages)} сообщений, "
+                f"встроено медиа: {stats.embedded}.\n"
+                "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
+            )
+            total_parts = len(parts)
+            sent_ok = True
+            try:
+                for idx, part in enumerate(parts, start=1):
+                    await _send_document_with_retry(
+                        reply_target,
+                        part.path,
+                        part_filename(file_prefix, stamp, idx, total_parts),
+                        part_caption(base_caption, part, idx, total_parts, stats),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось отправить экспорт чата %s для %s: %s",
+                    chat.chat_id,
+                    owner_id,
+                    exc,
+                )
+                failed_chats.append(label)
+                sent_ok = False
+            finally:
+                cleanup_export_parts(parts)
+
+            if not sent_ok:
+                continue
+            if stats.truncated_msgs:
+                truncated_chats.append(label)
+                continue
+
+            deleted, _, _ = await db.purge_owner_messages(
+                owner_id,
+                keys=exported_keys,
+                drop_empty_connections=False,
+                vacuum=False,
+            )
+            ok_chats += 1
+            ok_msgs += deleted
+
+        deleted_conns = 0
+        freed = 0
+        if ok_chats > 0:
+            deleted_conns, _ = await db.cleanup_empty_owner_after_export(owner_id)
+            freed = max(0, size_before - db.db_size_bytes())
+
+        if ok_chats > 0:
+            conn_note = " и запись о подключении" if deleted_conns else ""
+            lines = [
+                "🧹 <b>Экспорт по чатам завершён.</b>",
+                f"Выгружено и очищено чатов: <b>{ok_chats}</b> "
+                f"(сообщений: <b>{ok_msgs}</b>{conn_note}), освобождено ~{human_size(freed)}.",
+                "",
+                "Файлы остались в разделе «Файлы» этого чата в Telegram, "
+                "локальные копии вложений из них удалены с сервера.",
+            ]
+        else:
+            lines = [
+                "⚠️ <b>Ни один чат не был очищен.</b>",
+                "Не удалось полностью выгрузить переписки — данные сохранены на сервере.",
+            ]
+
+        if truncated_chats:
+            lines.append("")
+            lines.append(
+                f"⚠️ Неполный экспорт (НЕ удалены, {len(truncated_chats)}): "
+                f"{_format_chat_list(truncated_chats)}"
+            )
+        if failed_chats:
+            lines.append("")
+            lines.append(
+                f"❌ Ошибка отправки/сборки (НЕ удалены, {len(failed_chats)}): "
+                f"{_format_chat_list(failed_chats)}"
+            )
+
+        if deleted_conns:
+            lines.append("")
+            lines.append(
+                "Бот сам восстановит подключение при следующем событии, переписка продолжит сохраняться."
+            )
+        elif ok_chats > 0:
+            lines.append("")
+            lines.append("Подключение и оставшиеся/новые сообщения сохранены.")
+
+        await reply_target.answer("\n".join(lines), reply_markup=kb.main_menu())
+    finally:
+        _active_exports.discard(owner_id)
+
+
 async def _do_export(
     reply_target: Message,
     db: Database,
@@ -321,8 +509,7 @@ async def _do_export(
             )
         else:
             label = chat_title or messages[-1].chat_title or str(chat_id)
-            safe_name = re.sub(r"[^\w.-]+", "_", label)[:40].strip("_") or "chat"
-            file_prefix = f"perepiska_{safe_name}"
+            file_prefix = _safe_chat_prefix(label)
             base_caption = (
                 f"📦 Чат «{esc_limit(label, 120)}»: {len(messages)} сообщений, "
                 f"встроено медиа: {stats.embedded}.\n"
@@ -334,12 +521,12 @@ async def _do_export(
         total_parts = len(parts)
         try:
             for idx, part in enumerate(parts, start=1):
-                document = FSInputFile(
+                await _send_document_with_retry(
+                    reply_target,
                     part.path,
-                    filename=part_filename(file_prefix, stamp, idx, total_parts),
+                    part_filename(file_prefix, stamp, idx, total_parts),
+                    part_caption(base_caption, part, idx, total_parts, stats),
                 )
-                caption = part_caption(base_caption, part, idx, total_parts, stats)
-                await reply_target.answer_document(document, caption=caption)
         except Exception as exc:
             await reply_target.answer(
                 "❌ Не удалось отправить экспорт (вероятно, файл больше лимита Telegram). "
@@ -587,6 +774,26 @@ async def cb_confirm_export_clear(
         pass
     await _do_export(
         callback.message, db, bot, config, owner_id=callback.from_user.id, purge=True
+    )
+
+
+@router.callback_query(F.data == kb.CB_CONFIRM_EXPORT_BY_CHAT)
+async def cb_confirm_export_by_chat(
+    callback: CallbackQuery, db: Database, bot: Bot, config: Config
+) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _do_export_by_chat(
+        callback.message, db, bot, config, owner_id=callback.from_user.id
     )
 
 
