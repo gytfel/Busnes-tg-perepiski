@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -86,9 +88,11 @@ def build_help_text(admin_contact: str = "") -> str:
         "ℹ️ <b>Справка</b>\n\n"
         "📊 <b>Статус</b> — активные подключения и число сохранённых сообщений\n"
         "🔍 <b>Поиск</b> — найти сообщение по тексту (нажмите и введите слово)\n"
+        "💬 <b>Чаты</b> — список сохранённых диалогов: выгрузить и очистить конкретный чат "
+        "(даже если он удалён в Telegram)\n"
         "📦 <b>Экспорт</b> — выгрузить всю переписку в HTML-файл и затем <b>стереть</b> "
         "сохранённое с сервера (после подтверждения и успешной отправки файла)\n\n"
-        "Те же действия есть и командами: /status, /search, /export_clear.\n\n"
+        "Те же действия есть и командами: /status, /search, /chats, /export_clear.\n\n"
         f"{admin_support_note(admin_contact)}\n\n"
         "⚠️ Бот работает только с аккаунтом, который сам его подключил, и обрабатывает "
         "вашу собственную переписку. Соблюдайте законы вашей страны о записи переписки."
@@ -98,6 +102,7 @@ def build_help_text(admin_contact: str = "") -> str:
 HELP_TEXT = build_help_text()
 
 SEARCH_LIMIT = 20
+CHATS_PER_PAGE = 8
 
 
 class SearchStates(StatesGroup):
@@ -183,6 +188,77 @@ async def _request_export_clear(message: Message, db: Database) -> None:
     )
 
 
+async def _edit_or_ignore(
+    message: Message, text: str, reply_markup: Any | None = None
+) -> None:
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+def _parse_chat_cb(data: str | None, prefix: str) -> tuple[int, int] | None:
+    if not data or not data.startswith(prefix):
+        return None
+    parts = data[len(prefix) :].split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), max(0, int(parts[1]))
+    except ValueError:
+        return None
+
+
+def _parse_int_cb(data: str | None, prefix: str) -> int | None:
+    if not data or not data.startswith(prefix):
+        return None
+    try:
+        return int(data[len(prefix) :])
+    except ValueError:
+        return None
+
+
+async def _render_chats_page(
+    owner_id: int, db: Database, page: int
+) -> tuple[str, Any | None]:
+    items, total = await db.list_chats(owner_id, limit=CHATS_PER_PAGE, offset=page * CHATS_PER_PAGE)
+    if total == 0:
+        return "💬 Пока нет сохранённых диалогов.", None
+    total_pages = max(1, (total + CHATS_PER_PAGE - 1) // CHATS_PER_PAGE)
+    if page >= total_pages:
+        page = total_pages - 1
+        items, total = await db.list_chats(
+            owner_id, limit=CHATS_PER_PAGE, offset=page * CHATS_PER_PAGE
+        )
+    text = (
+        f"💬 <b>Сохранённые чаты</b> ({total})\n"
+        "Выберите диалог, чтобы посмотреть сводку и выгрузить его с очисткой.\n"
+        "<i>Чаты, удалённые в Telegram, остаются здесь до выгрузки и очистки.</i>"
+    )
+    markup = kb.chats_list_menu(
+        [(c.chat_id, c.chat_title, c.msg_count) for c in items], page, total_pages
+    )
+    return text, markup
+
+
+def _format_chat_card(summary) -> str:
+    return (
+        f"💬 <b>{esc_limit(summary.chat_title, 150)}</b>\n"
+        f"🆔 ID: <code>{summary.chat_id}</code>\n\n"
+        f"✉️ Сообщений: <b>{summary.msg_count}</b>\n"
+        f"📎 С медиа: <b>{summary.media_count}</b>\n"
+        f"🕒 Период: {fmt_ts(summary.first_date)} — {fmt_ts(summary.last_date)} UTC"
+    )
+
+
+async def _show_chats(message: Message, db: Database) -> None:
+    if message.from_user is None:
+        return
+    text, markup = await _render_chats_page(message.from_user.id, db, page=0)
+    await message.answer(text, reply_markup=markup or kb.main_menu())
+
+
 async def _do_export(
     reply_target: Message,
     db: Database,
@@ -190,6 +266,9 @@ async def _do_export(
     config: Config,
     owner_id: int,
     purge: bool = False,
+    *,
+    chat_id: int | None = None,
+    chat_title: str | None = None,
 ) -> None:
     if owner_id in _active_exports:
         await reply_target.answer(
@@ -200,12 +279,14 @@ async def _do_export(
 
     _active_exports.add(owner_id)
     try:
-        messages = await db.all_messages(owner_id)
+        if chat_id is None:
+            messages = await db.all_messages(owner_id)
+            empty_msg = "Пока нечего экспортировать — сохранённых сообщений нет."
+        else:
+            messages = await db.chat_messages(owner_id, chat_id)
+            empty_msg = "В этом чате больше нет сохранённых сообщений."
         if not messages:
-            await reply_target.answer(
-                "Пока нечего экспортировать — сохранённых сообщений нет.",
-                reply_markup=kb.main_menu(),
-            )
+            await reply_target.answer(empty_msg, reply_markup=kb.main_menu())
             return
 
         exported_keys = [(m.connection_id, m.chat_id, m.message_id) for m in messages]
@@ -232,10 +313,21 @@ async def _do_export(
             return
 
         stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M")
-        base_caption = (
-            f"📦 Экспорт: {len(messages)} сообщений, встроено медиа: {stats.embedded}.\n"
-            "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
-        )
+        if chat_id is None:
+            file_prefix = "perepiska"
+            base_caption = (
+                f"📦 Экспорт: {len(messages)} сообщений, встроено медиа: {stats.embedded}.\n"
+                "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
+            )
+        else:
+            label = chat_title or messages[-1].chat_title or str(chat_id)
+            safe_name = re.sub(r"[^\w.-]+", "_", label)[:40].strip("_") or "chat"
+            file_prefix = f"perepiska_{safe_name}"
+            base_caption = (
+                f"📦 Чат «{esc_limit(label, 120)}»: {len(messages)} сообщений, "
+                f"встроено медиа: {stats.embedded}.\n"
+                "Откройте файл в браузере — фото/видео/голосовые играются прямо в нём."
+            )
 
         # Отправляем все части. Очистку делаем ТОЛЬКО после успешной доставки —
         # иначе данные пропали бы, не дойдя до владельца.
@@ -244,7 +336,7 @@ async def _do_export(
             for idx, part in enumerate(parts, start=1):
                 document = FSInputFile(
                     part.path,
-                    filename=part_filename("perepiska", stamp, idx, total_parts),
+                    filename=part_filename(file_prefix, stamp, idx, total_parts),
                 )
                 caption = part_caption(base_caption, part, idx, total_parts, stats)
                 await reply_target.answer_document(document, caption=caption)
@@ -268,18 +360,28 @@ async def _do_export(
                 )
                 return
 
+            drop_conns = chat_id is None
             msg_count, conn_count, freed = await db.purge_owner_messages(
-                owner_id, keys=exported_keys, drop_empty_connections=True
+                owner_id, keys=exported_keys, drop_empty_connections=drop_conns
             )
-            conn_note = " и запись о подключении" if conn_count else ""
-            await reply_target.answer(
-                f"🧹 <b>Ваши данные очищены.</b>\n"
-                f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{human_size(freed)}.\n\n"
-                "Локальные копии вложений из этого экспорта также удалены с сервера.\n"
-                "Бот сам восстановит подключение при следующем событии, переписка "
-                "продолжит сохраняться.",
-                reply_markup=kb.main_menu(),
-            )
+            if chat_id is None:
+                conn_note = " и запись о подключении" if conn_count else ""
+                await reply_target.answer(
+                    f"🧹 <b>Ваши данные очищены.</b>\n"
+                    f"Удалено: {msg_count} сообщений{conn_note}, освобождено ~{human_size(freed)}.\n\n"
+                    "Локальные копии вложений из этого экспорта также удалены с сервера.\n"
+                    "Бот сам восстановит подключение при следующем событии, переписка "
+                    "продолжит сохраняться.",
+                    reply_markup=kb.main_menu(),
+                )
+            else:
+                await reply_target.answer(
+                    f"🧹 <b>Чат очищен.</b>\n"
+                    f"Удалено: {msg_count} сообщений, освобождено ~{human_size(freed)}.\n\n"
+                    "Локальные копии вложений из этого чата также удалены с сервера. "
+                    "Остальные чаты и подключение сохранены.",
+                    reply_markup=kb.main_menu(),
+                )
     finally:
         _active_exports.discard(owner_id)
 
@@ -307,6 +409,12 @@ async def cmd_paysupport(message: Message, config: Config, state: FSMContext) ->
 async def cmd_status(message: Message, db: Database, state: FSMContext) -> None:
     await state.clear()
     await _show_status(message, db)
+
+
+@router.message(Command("chats"))
+async def cmd_chats(message: Message, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    await _show_chats(message, db)
 
 
 @router.message(Command("export"))
@@ -346,6 +454,112 @@ async def cmd_search(
 async def btn_status(message: Message, db: Database, state: FSMContext) -> None:
     await state.clear()
     await _show_status(message, db)
+
+
+@router.message(F.text == kb.BTN_CHATS)
+async def btn_chats(message: Message, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    await _show_chats(message, db)
+
+
+@router.callback_query(F.data == kb.CB_CHATS_NOOP)
+async def cb_chats_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith(kb.CB_CHATS_PAGE_PREFIX))
+async def cb_chats_page(callback: CallbackQuery, db: Database) -> None:
+    page = _parse_int_cb(callback.data, kb.CB_CHATS_PAGE_PREFIX)
+    if not isinstance(callback.message, Message) or page is None:
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    text, markup = await _render_chats_page(callback.from_user.id, db, page=max(0, page))
+    await _edit_or_ignore(callback.message, text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith(kb.CB_CHATS_VIEW_PREFIX))
+async def cb_chats_view(callback: CallbackQuery, db: Database) -> None:
+    parsed = _parse_chat_cb(callback.data, kb.CB_CHATS_VIEW_PREFIX)
+    if not isinstance(callback.message, Message) or parsed is None:
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    chat_id, page = parsed
+    summary = await db.get_chat_summary(callback.from_user.id, chat_id)
+    if summary is None:
+        await callback.answer("В этом чате больше нет сообщений.", show_alert=True)
+        text, markup = await _render_chats_page(callback.from_user.id, db, page=page)
+        await _edit_or_ignore(callback.message, text, reply_markup=markup)
+        return
+    await callback.answer()
+    await _edit_or_ignore(
+        callback.message,
+        _format_chat_card(summary),
+        reply_markup=kb.chat_card_menu(chat_id, page),
+    )
+
+
+@router.callback_query(F.data.startswith(kb.CB_CHATS_ASK_CLEAR_PREFIX))
+async def cb_chats_ask_clear(callback: CallbackQuery, db: Database) -> None:
+    parsed = _parse_chat_cb(callback.data, kb.CB_CHATS_ASK_CLEAR_PREFIX)
+    if not isinstance(callback.message, Message) or parsed is None:
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    chat_id, page = parsed
+    summary = await db.get_chat_summary(callback.from_user.id, chat_id)
+    if summary is None:
+        await callback.answer("В этом чате больше нет сообщений.", show_alert=True)
+        text, markup = await _render_chats_page(callback.from_user.id, db, page=page)
+        await _edit_or_ignore(callback.message, text, reply_markup=markup)
+        return
+    await callback.answer()
+    await _edit_or_ignore(
+        callback.message,
+        "⚠️ <b>Подтверждение выгрузки и очистки чата</b>\n\n"
+        f"Чат: <b>{esc_limit(summary.chat_title, 150)}</b>\n"
+        f"После отправки файла все сохранённые сообщения этого чата (<b>{summary.msg_count}</b>) "
+        "и локальные копии его вложений будут удалены с сервера. Остальные чаты и подключение сохранятся.\n\n"
+        "Продолжить?",
+        reply_markup=kb.confirm_chat_clear_menu(chat_id, page),
+    )
+
+
+@router.callback_query(F.data.startswith(kb.CB_CHATS_CONFIRM_CLEAR_PREFIX))
+async def cb_chats_confirm_clear(
+    callback: CallbackQuery, db: Database, bot: Bot, config: Config
+) -> None:
+    chat_id = _parse_int_cb(callback.data, kb.CB_CHATS_CONFIRM_CLEAR_PREFIX)
+    if not isinstance(callback.message, Message) or chat_id is None:
+        await callback.answer()
+        return
+    if callback.from_user.id != callback.message.chat.id:
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    summary = await db.get_chat_summary(callback.from_user.id, chat_id)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _do_export(
+        callback.message,
+        db,
+        bot,
+        config,
+        owner_id=callback.from_user.id,
+        purge=True,
+        chat_id=chat_id,
+        chat_title=summary.chat_title if summary else None,
+    )
 
 
 @router.message(F.text.in_({kb.BTN_EXPORT, kb.BTN_LEGACY_EXPORT_CLEAR}))
