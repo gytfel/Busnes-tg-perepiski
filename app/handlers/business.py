@@ -47,9 +47,9 @@ _DELETE_WINDOW = 3.0
 _pending_deletes: dict[tuple[str, int], dict] = {}
 _background_tasks: set[asyncio.Task] = set()
 
-# Стикеры, обычные голосовые, кружки и фото сохраняем в базу/экспорт, но не
+# Стикеры, обычные голосовые, кружки, фото, видео и GIF сохраняем в базу/экспорт, но не
 # дублируем сразу при получении (исчезающие из ответа шлём сразу отдельно).
-_NO_IMMEDIATE_NOTIFY = {"sticker", "voice", "video_note", "photo"}
+_NO_IMMEDIATE_NOTIFY = {"sticker", "voice", "video_note", "photo", "video", "animation"}
 
 # Типы вложений, которые Telegram скрывает при обычной доставке и отдаёт в
 # reply_to_message с has_protected_content=True (одноразовые/исчезающие).
