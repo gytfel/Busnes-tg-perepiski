@@ -90,6 +90,7 @@ class PlateshClient:
         self._bot_info_until = 0.0
         self._business_owners: dict[str, int] = {}  # business_connection_id -> владелец аккаунта
         self._business_reminded: dict[int, float] = {}
+        self._keyboard_cleared: set[int] = set()
         # Что показывать на кнопках «Назад»/«Продлить» — задаёт paywall().
         self._offer_products: list[str] | None = None
         self._offer_text = PAYWALL_TEXT
@@ -341,6 +342,7 @@ class PlateshClient:
                         first_name=message.from_user.first_name,
                     )
                     self.forget(message.from_user.id)
+                    self._keyboard_cleared.discard(message.from_user.id)
                     return
                 except (PlateshTransientError, aiohttp.ClientError, asyncio.TimeoutError):
                     continue
@@ -495,27 +497,52 @@ class PlateshClient:
         return self._business_owners[connection_id]
 
     def paywall(self, products: Iterable[str] | None = None, *, allow_commands: Iterable[str] = ("paysupport",),
-                exempt_users: Iterable[int] = (), text: str = PAYWALL_TEXT, business_text: str = BUSINESS_TEXT,
+                exempt_users: Iterable[int] = (), menu_buttons: Iterable[str] = (),
+                text: str = PAYWALL_TEXT, business_text: str = BUSINESS_TEXT,
                 method_text: str = METHOD_TEXT, coin_text: str = COIN_TEXT):
         """Middleware aiogram: бот работает только для тех, у кого оплачен доступ.
 
-        - сообщения и кнопки в личке: без оплаты — предложение оплатить;
+        - сообщения и кнопки в личке: без оплаты — убираем старую Reply-клавиатуру и предлагаем оплатить;
         - Telegram Business (бот подключён к аккаунту пользователя): пока владелец аккаунта не оплатил,
           его переписка боту не передаётся (бот её не обрабатывает и не сохраняет), а владелец
           получает предложение оплатить (не чаще раза в 6 часов).
 
         products — какие товары открывают бота (None — любой оплаченный товар).
+        menu_buttons — тексты кнопок Reply-клавиатуры, при нажатии на которые всегда шлём ReplyKeyboardRemove.
         text — сообщение с кнопками подписок; method_text и coin_text — подписи к выбору способа оплаты и монеты.
         """
         from aiogram import BaseMiddleware
-        from aiogram.types import BusinessConnection, BusinessMessagesDeleted, CallbackQuery, Message
+        from aiogram.types import (
+            BusinessConnection,
+            BusinessMessagesDeleted,
+            CallbackQuery,
+            Message,
+            ReplyKeyboardRemove,
+        )
 
         client = self
         products = list(products) if products else None
         allowed = {f"/{c.lstrip('/')}" for c in allow_commands}
         exempt = set(exempt_users) | self.admins
+        menu_btn_texts = {b.strip() for b in menu_buttons if b and b.strip()}
         self._offer_products, self._offer_text = products, text
         self._method_text, self._coin_text = method_text, coin_text
+
+        async def clear_reply_keyboard(bot: Any, user_id: int, *, force: bool = False) -> None:
+            if not force and user_id in client._keyboard_cleared:
+                return
+            try:
+                await bot.send_message(
+                    user_id,
+                    "🔒 Доступ ограничен — нужна подписка.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+            except Exception as exc:
+                log.debug("Не удалось скрыть клавиатуру для %s: %s", user_id, exc)
+                return
+            if len(client._keyboard_cleared) >= _CACHE_LIMIT:
+                client._keyboard_cleared.clear()
+            client._keyboard_cleared.add(user_id)
 
         async def remind_owner(bot: Any, owner_id: int) -> None:
             now = time.monotonic()
@@ -529,6 +556,7 @@ class PlateshClient:
                 if len(client._business_reminded) >= _CACHE_LIMIT:
                     client._business_reminded.clear()
             client._business_reminded[owner_id] = now
+            await clear_reply_keyboard(bot, owner_id)
             with suppress(Exception):
                 await bot.send_message(owner_id, business_text, reply_markup=await client.offer_markup(products))
 
@@ -548,6 +576,7 @@ class PlateshClient:
                 log.warning("Platesh недоступен, бизнес-сообщение пропущено без проверки: %s", exc)
                 return await handler(event, data)
             if paid:
+                client._keyboard_cleared.discard(owner)
                 return await handler(event, data)
             if isinstance(event, BusinessConnection):
                 # Само подключение пропускаем — код бота его запомнит; предложение оплатить — следом.
@@ -579,18 +608,28 @@ class PlateshClient:
                     return await handler(event, data)
                 if user.id in exempt:
                     log.info("Пейволл: %s — админ или владелец, без оплаты", user.id)
+                    client._keyboard_cleared.discard(user.id)
                     return await handler(event, data)
+                should_clear_kb = False
                 try:
                     if await client.has_any_access(user.id, products):
                         log.debug("Пейволл: %s — подписка есть", user.id)
+                        client._keyboard_cleared.discard(user.id)
                         return await handler(event, data)
                     log.info("Пейволл: %s — подписки нет, показано предложение оплатить", user.id)
                     markup, message_text = await client.offer_markup(products), text
+                    should_clear_kb = True
                 except (PlateshError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                     log.warning("Platesh недоступен: %s", exc)
                     markup, message_text = None, UNAVAILABLE_TEXT
                 if isinstance(event, CallbackQuery):
-                    await event.answer()
+                    await event.answer("🔒 Нужна подписка." if should_clear_kb else None)
+                if should_clear_kb:
+                    is_menu_btn = (
+                        isinstance(event, Message)
+                        and (event.text or "").strip() in menu_btn_texts
+                    )
+                    await clear_reply_keyboard(data["bot"], user.id, force=is_menu_btn)
                 await data["bot"].send_message(user.id, message_text, reply_markup=markup)
                 return None
 
