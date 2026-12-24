@@ -94,6 +94,9 @@ class PlateshClient:
         # Что показывать на кнопках «Назад»/«Продлить» — задаёт paywall().
         self._offer_products: list[str] | None = None
         self._offer_text = PAYWALL_TEXT
+        self._offer_photo_bytes: bytes | None = None
+        self._offer_photo_filename = "paywall.jpg"
+        self._offer_photo_file_id: str | None = None
         self._method_text = METHOD_TEXT
         self._coin_text = COIN_TEXT
 
@@ -374,7 +377,10 @@ class PlateshClient:
             await callback.answer()
             if edit and isinstance(callback.message, Message):
                 try:
-                    await callback.message.edit_text(text, reply_markup=markup, **_parse_mode(parse_mode))
+                    if callback.message.photo:
+                        await callback.message.edit_caption(caption=text, reply_markup=markup, **_parse_mode(parse_mode))
+                    else:
+                        await callback.message.edit_text(text, reply_markup=markup, **_parse_mode(parse_mode))
                     return
                 except TelegramBadRequest as exc:
                     if "not modified" in str(exc):
@@ -499,7 +505,8 @@ class PlateshClient:
     def paywall(self, products: Iterable[str] | None = None, *, allow_commands: Iterable[str] = ("paysupport",),
                 exempt_users: Iterable[int] = (), menu_buttons: Iterable[str] = (),
                 text: str = PAYWALL_TEXT, business_text: str = BUSINESS_TEXT,
-                method_text: str = METHOD_TEXT, coin_text: str = COIN_TEXT):
+                method_text: str = METHOD_TEXT, coin_text: str = COIN_TEXT,
+                photo_bytes: bytes | None = None, photo_filename: str = "paywall.jpg"):
         """Middleware aiogram: бот работает только для тех, у кого оплачен доступ.
 
         - сообщения и кнопки в личке: без оплаты — убираем старую Reply-клавиатуру и предлагаем оплатить;
@@ -510,9 +517,11 @@ class PlateshClient:
         products — какие товары открывают бота (None — любой оплаченный товар).
         menu_buttons — тексты кнопок Reply-клавиатуры, при нажатии на которые всегда шлём ReplyKeyboardRemove.
         text — сообщение с кнопками подписок; method_text и coin_text — подписи к выбору способа оплаты и монеты.
+        photo_bytes — опциональное изображение к сообщению пейволла.
         """
         from aiogram import BaseMiddleware
         from aiogram.types import (
+            BufferedInputFile,
             BusinessConnection,
             BusinessMessagesDeleted,
             CallbackQuery,
@@ -527,6 +536,37 @@ class PlateshClient:
         menu_btn_texts = {b.strip() for b in menu_buttons if b and b.strip()}
         self._offer_products, self._offer_text = products, text
         self._method_text, self._coin_text = method_text, coin_text
+        self._offer_photo_bytes = photo_bytes
+        self._offer_photo_filename = photo_filename
+        self._offer_photo_file_id = None
+
+        async def send_offer(bot: Any, user_id: int, msg_text: str, markup: Any, *, with_photo: bool = True) -> None:
+            if with_photo and client._offer_photo_bytes and len(msg_text) <= 1024:
+                if client._offer_photo_file_id:
+                    try:
+                        await bot.send_photo(
+                            user_id,
+                            client._offer_photo_file_id,
+                            caption=msg_text,
+                            reply_markup=markup,
+                        )
+                        return
+                    except Exception as exc:
+                        log.debug("Кэшированный file_id фото пейволла не сработал: %s", exc)
+                        client._offer_photo_file_id = None
+                try:
+                    sent = await bot.send_photo(
+                        user_id,
+                        BufferedInputFile(client._offer_photo_bytes, filename=client._offer_photo_filename),
+                        caption=msg_text,
+                        reply_markup=markup,
+                    )
+                    if getattr(sent, "photo", None):
+                        client._offer_photo_file_id = sent.photo[-1].file_id
+                    return
+                except Exception as exc:
+                    log.warning("Не удалось отправить фото пейволла, шлю текстом: %s", exc)
+            await bot.send_message(user_id, msg_text, reply_markup=markup)
 
         async def clear_reply_keyboard(bot: Any, user_id: int, *, force: bool = False) -> None:
             if not force and user_id in client._keyboard_cleared:
@@ -558,7 +598,7 @@ class PlateshClient:
             client._business_reminded[owner_id] = now
             await clear_reply_keyboard(bot, owner_id)
             with suppress(Exception):
-                await bot.send_message(owner_id, business_text, reply_markup=await client.offer_markup(products))
+                await send_offer(bot, owner_id, business_text, await client.offer_markup(products))
 
         async def business(handler: Callable[..., Awaitable[Any]], event: Any, data: dict[str, Any]) -> Any:
             bot = data["bot"]
@@ -630,7 +670,7 @@ class PlateshClient:
                         and (event.text or "").strip() in menu_btn_texts
                     )
                     await clear_reply_keyboard(data["bot"], user.id, force=is_menu_btn)
-                await data["bot"].send_message(user.id, message_text, reply_markup=markup)
+                await send_offer(data["bot"], user.id, message_text, markup, with_photo=should_clear_kb)
                 return None
 
         return Paywall()
