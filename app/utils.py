@@ -95,6 +95,37 @@ def esc_limit(text: str | None, max_escaped: int) -> str:
     return esc_split(text, max_escaped)[0]
 
 
+_bot_username_cache: dict[int, str | None] = {}
+
+
+async def get_bot_username(bot: Bot) -> str | None:
+    """Возвращает и кэширует username бота (без '@')."""
+    if bot.id in _bot_username_cache:
+        return _bot_username_cache[bot.id]
+    try:
+        me = await bot.get_me()
+    except Exception as exc:
+        logger.warning("Не удалось получить username бота: %s", exc)
+        return None
+    _bot_username_cache[bot.id] = me.username
+    return me.username
+
+
+def build_connect_guide(bot_username: str | None = None) -> str:
+    """Краткая инструкция по подключению бота к Telegram Business."""
+    clean = (bot_username or "").strip().lstrip("@")
+    handle = f"<code>@{esc(clean)}</code>" if clean else "username этого бота"
+    return (
+        "🚀 <b>Как подключить бота (3 шага):</b>\n"
+        "<blockquote>"
+        "1. Откройте <b>Настройки → Telegram Business → Чат-боты</b>.\n"
+        f"2. Введите {handle}.\n"
+        "3. Выберите <b>«Все чаты»</b> (или нужные) и сохраните."
+        "</blockquote>\n"
+        "После сохранения бот пришлёт сюда подтверждение. Нужен <b>Telegram Premium</b>."
+    )
+
+
 def admin_support_note(admin_contact: str = "") -> str:
     """Строка про обращение к администратору в критичных и важных случаях."""
     contact = admin_contact.strip()
