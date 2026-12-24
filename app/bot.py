@@ -22,7 +22,8 @@ from app.config import Config, load_config, reload_into
 from app.database import Database
 from app.handlers import business, commands, groups
 from app.maintenance import run_maintenance
-from app.platesh_client import PlateshClient, PlateshError
+from app.platesh_client import CALLBACK_PREFIX, PAYLOAD_PREFIX, PlateshClient, PlateshError
+from app.utils import build_connect_guide, get_bot_username
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,119 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
     dp.message.outer_middleware(tracker)
     dp.callback_query.outer_middleware(tracker)
     if platesh is not None:
+        _paid_cache_limit = 5000
+        awaiting_payment: set[int] = set()
+        no_access_seen: set[int] = set()
+
+        def _mark_user(bucket: set[int], uid: int) -> None:
+            if len(bucket) >= _paid_cache_limit:
+                bucket.clear()
+            bucket.add(uid)
+
+        async def _send_post_payment_guide(bot: Bot, user_id: int) -> None:
+            try:
+                conns = await db.list_connections(user_id)
+                has_active = any(bool(c["is_enabled"]) for c in conns)
+            except Exception as exc:
+                logger.warning("Не удалось проверить подключение для %s после оплаты: %s", user_id, exc)
+                has_active = False
+            if has_active:
+                text = (
+                    "✅ <b>Подписка активирована!</b>\n\n"
+                    "Бот уже подключён к вашему Telegram Business и продолжает сохранять переписку."
+                )
+            else:
+                username = await get_bot_username(bot)
+                text = f"✅ <b>Подписка активирована!</b>\n\n{build_connect_guide(username)}"
+            try:
+                await bot.send_message(user_id, text, reply_markup=kb.main_menu())
+            except Exception as exc:
+                logger.warning("Не удалось отправить инструкцию после оплаты пользователю %s: %s", user_id, exc)
+
+        class _TrackPayClickMiddleware(BaseMiddleware):
+            async def __call__(
+                self,
+                handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                event: TelegramObject,
+                data: dict[str, Any],
+            ) -> Any:
+                if (
+                    isinstance(event, CallbackQuery)
+                    and event.from_user is not None
+                    and (event.data or "").startswith(f"{CALLBACK_PREFIX}pay:")
+                ):
+                    _mark_user(awaiting_payment, event.from_user.id)
+                return await handler(event, data)
+
+        class _BeforePaywallMiddleware(BaseMiddleware):
+            async def __call__(
+                self,
+                handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                event: TelegramObject,
+                data: dict[str, Any],
+            ) -> Any:
+                if (
+                    not isinstance(event, Message)
+                    or event.chat.type != "private"
+                    or event.from_user is None
+                    or event.business_connection_id is not None
+                ):
+                    return await handler(event, data)
+                uid = event.from_user.id
+                sp = event.successful_payment
+                if sp is not None and sp.invoice_payload.startswith(PAYLOAD_PREFIX):
+                    result = await handler(event, data)
+                    awaiting_payment.discard(uid)
+                    no_access_seen.discard(uid)
+                    await _send_post_payment_guide(data["bot"], uid)
+                    return result
+                data["_passed_paywall"] = False
+                result = await handler(event, data)
+                if not data.get("_passed_paywall"):
+                    _mark_user(no_access_seen, uid)
+                return result
+
+        class _AfterPaywallMiddleware(BaseMiddleware):
+            async def __call__(
+                self,
+                handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                event: TelegramObject,
+                data: dict[str, Any],
+            ) -> Any:
+                if (
+                    not isinstance(event, Message)
+                    or event.chat.type != "private"
+                    or event.from_user is None
+                    or event.business_connection_id is not None
+                ):
+                    return await handler(event, data)
+                data["_passed_paywall"] = True
+                if event.successful_payment is not None:
+                    return await handler(event, data)
+                parts = event.text.split() if event.text else []
+                cmd = parts[0].split("@")[0].lower() if parts else ""
+                if cmd == "/paysupport":
+                    return await handler(event, data)
+                uid = event.from_user.id
+                just_guided = False
+                if uid in awaiting_payment and uid in no_access_seen:
+                    awaiting_payment.discard(uid)
+                    no_access_seen.discard(uid)
+                    await _send_post_payment_guide(data["bot"], uid)
+                    just_guided = True
+                result = await handler(event, data)
+                if cmd == "/start" and not just_guided:
+                    try:
+                        conns = await db.list_connections(uid)
+                        if not any(bool(c["is_enabled"]) for c in conns):
+                            username = await get_bot_username(data["bot"])
+                            await event.answer(build_connect_guide(username))
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить инструкцию в /start пользователю %s: %s", uid, exc)
+                return result
+
+        dp.callback_query.outer_middleware(_TrackPayClickMiddleware())
+        dp.message.outer_middleware(_BeforePaywallMiddleware())
         # Раньше остальных роутеров: подтверждение оплат Stars и кнопки «Оплатить»/«Продлить».
         dp.include_router(platesh.router(guard=False))
         # Без оплаты: в личке — предложение оплатить, бизнес-переписка не сохраняется.
@@ -154,6 +268,7 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             photo_bytes=_load_paywall_photo(),
             photo_filename="paywall.jpg",
         )
+        dp.message.outer_middleware(_AfterPaywallMiddleware())
     dp.include_router(commands.router)
     dp.include_router(groups.router)
     dp.include_router(business.router)
