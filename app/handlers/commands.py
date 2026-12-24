@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, F, Router
@@ -18,7 +20,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, FSInputFile, Message, TelegramObject
+from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message, TelegramObject
 
 from app import keyboards as kb
 from app.auth import is_authorized_user
@@ -75,13 +77,23 @@ class _AccessMiddleware(BaseMiddleware):
 router.message.outer_middleware(_AccessMiddleware())
 router.callback_query.outer_middleware(_AccessMiddleware())
 
+BRAND_PHOTO_B64 = Path(__file__).resolve().parent.parent / "assets" / "paywall_photo.b64"
+_start_photo_file_id: str | None = None
+
+
+def _load_brand_photo() -> bytes | None:
+    try:
+        return base64.b64decode(BRAND_PHOTO_B64.read_text(encoding="ascii"))
+    except Exception as exc:
+        logger.warning("Не удалось загрузить фото для /start: %s", exc)
+        return None
+
+
 START_TEXT = (
-    "👋 <b>Привет!</b> Это бот-архиватор переписки для вашего Telegram Business.\n\n"
-    "Что я умею, когда подключён к вашему аккаунту:\n"
-    "• сохраняю входящие и исходящие сообщения ваших чатов;\n"
-    "• присылаю сюда копию, если сообщение <b>удалили</b> (🗑);\n"
-    "• показываю, что было <b>изменено</b> (✏️), — старую и новую версии.\n\n"
-    "Пользуйтесь <b>кнопками снизу</b> 👇"
+    "👋 <b>Привет!</b>\n\n"
+    "Сохраняю удалённые и изменённые сообщения Telegram Business, "
+    "исчезающие вложения и экспорт чатов.\n\n"
+    "Пользуйтесь кнопками снизу 👇"
 )
 
 def build_help_text(admin_contact: str = "") -> str:
@@ -718,8 +730,30 @@ async def _do_export(
 # --- Слэш-команды ----------------------------------------------------------
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
+    global _start_photo_file_id
     await state.clear()
-    await message.answer(START_TEXT, reply_markup=kb.main_menu())
+    markup = kb.main_menu()
+    if _start_photo_file_id:
+        try:
+            await message.answer_photo(_start_photo_file_id, caption=START_TEXT, reply_markup=markup)
+            return
+        except Exception as exc:
+            logger.debug("Кэшированный file_id фото /start не сработал: %s", exc)
+            _start_photo_file_id = None
+    photo = _load_brand_photo()
+    if photo:
+        try:
+            sent = await message.answer_photo(
+                BufferedInputFile(photo, filename="welcome.jpg"),
+                caption=START_TEXT,
+                reply_markup=markup,
+            )
+            if sent.photo:
+                _start_photo_file_id = sent.photo[-1].file_id
+            return
+        except Exception as exc:
+            logger.warning("Не удалось отправить фото для /start, шлю текстом: %s", exc)
+    await message.answer(START_TEXT, reply_markup=markup)
 
 
 @router.message(Command("help"))
