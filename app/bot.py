@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import sys
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher
@@ -42,19 +44,28 @@ async def run_env_reloader(config: Config, interval: int = ENV_RELOAD_INTERVAL) 
             logger.exception("Не удалось перечитать .env (оставляю прежние значения)")
 
 
+PAYWALL_PHOTO_B64 = Path(__file__).resolve().parent / "assets" / "paywall_photo.b64"
+
+
+def _load_paywall_photo() -> bytes | None:
+    try:
+        raw = PAYWALL_PHOTO_B64.read_text(encoding="ascii")
+        return base64.b64decode(raw)
+    except Exception as exc:
+        logger.warning("Не удалось загрузить фото пейволла: %s", exc)
+        return None
+
+
 PAYWALL_TEXT = (
-    "🔒 <b>Бот ограничен</b>\n\n"
-    "Чтобы пользоваться ботом, нужна подписка. С ней я:\n"
-    "• сохраняю сообщения ваших чатов в Telegram Business;\n"
-    "• присылаю копию, если собеседник <b>удалит</b> или <b>изменит</b> сообщение;\n"
-    "• ищу по переписке и выгружаю её в файл.\n\n"
-    "Выберите подписку:"
+    "🔒 <b>Нужна подписка</b>\n\n"
+    "Сохраняю удалённые и изменённые сообщения Telegram Business, "
+    "исчезающие вложения и экспорт чатов.\n\n"
+    "Выберите тариф:"
 )
 BUSINESS_PAYWALL_TEXT = (
-    "🔒 <b>Бот ограничен</b>\n\n"
-    "Бот подключён к вашему аккаунту, но <b>сохранять переписку начнёт после оформления подписки</b>. "
-    "До этого сообщения не записываются.\n\n"
-    "Выберите подписку:"
+    "🔒 <b>Нужна подписка</b>\n\n"
+    "Бот подключён, но начнёт сохранять переписку сразу после оплаты.\n\n"
+    "Выберите тариф:"
 )
 METHOD_TEXT = "Выберите способ оплаты:"
 COIN_TEXT = "Выберите монету:"
@@ -132,6 +143,8 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             business_text=BUSINESS_PAYWALL_TEXT,
             method_text=METHOD_TEXT,
             coin_text=COIN_TEXT,
+            photo_bytes=_load_paywall_photo(),
+            photo_filename="paywall.jpg",
         )
     dp.include_router(commands.router)
     dp.include_router(groups.router)
