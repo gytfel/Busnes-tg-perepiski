@@ -23,7 +23,7 @@ from app.database import Database
 from app.handlers import business, commands, groups
 from app.maintenance import run_maintenance
 from app.platesh_client import CALLBACK_PREFIX, PAYLOAD_PREFIX, PlateshClient, PlateshError
-from app.utils import build_connect_guide, get_bot_username
+from app.utils import build_connect_guide, build_connect_markup, get_bot_username
 
 logger = logging.getLogger(__name__)
 
@@ -149,13 +149,28 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             if has_active:
                 text = (
                     "✅ <b>Подписка активирована!</b>\n\n"
-                    "Бот уже подключён к вашему Telegram Business и продолжает сохранять переписку."
+                    "Бот уже подключён к вашему аккаунту и продолжает сохранять переписку."
                 )
-            else:
-                username = await get_bot_username(bot)
-                text = f"✅ <b>Подписка активирована!</b>\n\n{build_connect_guide(username)}"
+                try:
+                    await bot.send_message(user_id, text, reply_markup=kb.main_menu())
+                except Exception as exc:
+                    logger.warning("Не удалось отправить подтверждение оплаты пользователю %s: %s", user_id, exc)
+                return
             try:
-                await bot.send_message(user_id, text, reply_markup=kb.main_menu())
+                await bot.send_message(
+                    user_id,
+                    "✅ <b>Подписка активирована!</b>\n\nМеню управления открыто снизу 👇",
+                    reply_markup=kb.main_menu(),
+                )
+            except Exception as exc:
+                logger.warning("Не удалось вернуть меню после оплаты пользователю %s: %s", user_id, exc)
+            username = await get_bot_username(bot)
+            try:
+                await bot.send_message(
+                    user_id,
+                    build_connect_guide(username),
+                    reply_markup=build_connect_markup(username),
+                )
             except Exception as exc:
                 logger.warning("Не удалось отправить инструкцию после оплаты пользователю %s: %s", user_id, exc)
 
@@ -236,7 +251,10 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
                         conns = await db.list_connections(uid)
                         if not any(bool(c["is_enabled"]) for c in conns):
                             username = await get_bot_username(data["bot"])
-                            await event.answer(build_connect_guide(username))
+                            await event.answer(
+                                build_connect_guide(username),
+                                reply_markup=build_connect_markup(username),
+                            )
                     except Exception as exc:
                         logger.warning("Не удалось отправить инструкцию в /start пользователю %s: %s", uid, exc)
                 return result
