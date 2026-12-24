@@ -15,6 +15,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
+from app import keyboards as kb
 from app.config import Config, load_config, reload_into
 from app.database import Database
 from app.handlers import business, commands, groups
@@ -118,6 +119,15 @@ def build_dispatcher(db: Database, config: Config, platesh: PlateshClient | None
             # /help не пропускаем: он показывает всё меню бота — без подписки это выглядит как открытый доступ.
             allow_commands=("paysupport",),
             exempt_users=[config.owner_id] if config.owner_id else (),
+            menu_buttons=(
+                kb.BTN_STATUS,
+                kb.BTN_SEARCH,
+                kb.BTN_CHATS,
+                kb.BTN_EXPORT,
+                kb.BTN_LEGACY_EXPORT_CLEAR,
+                kb.BTN_HELP,
+                kb.BTN_CANCEL,
+            ),
             text=PAYWALL_TEXT,
             business_text=BUSINESS_PAYWALL_TEXT,
             method_text=METHOD_TEXT,
