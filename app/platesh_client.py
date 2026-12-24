@@ -256,16 +256,19 @@ class PlateshClient:
 
     async def offer_markup(self, products: Iterable[str] | None = None):
         """Шаг 1 — кнопки подписок «📅 На 30 дней». Цены и способ оплаты — следующим шагом."""
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        from aiogram.types import InlineKeyboardMarkup
 
         _, offered = await self._offered(products)
-        rows = [[InlineKeyboardButton(text=f"📅 {_plan_names(p, offered)[0]}", callback_data=f"{CALLBACK_PREFIX}plan:{p['id']}")]
-                for p in offered]
+        rows = [[_inline_btn(
+            text=f"📅 {_plan_names(p, offered)[0]}",
+            callback_data=f"{CALLBACK_PREFIX}plan:{p['id']}",
+            style="primary",
+        )] for p in offered]
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def method_offer(self, product_id: str, *, back: bool = True) -> tuple[str, Any] | None:
-        """Шаг 2 — текст и кнопки «⭐ Telegram Stars — 350 ⭐» / «💎 CryptoBot — 4 TON» для одной подписки."""
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        """Шаг 2 — карточка подписки и цветные кнопки способов оплаты (Stars / CryptoBot / СБП)."""
+        from aiogram.types import InlineKeyboardMarkup
 
         info, offered = await self._offered(self._offer_products)
         product = next((p for p in offered if p["id"] == product_id), None)
@@ -276,28 +279,31 @@ class PlateshClient:
             # Цена в фиате (5 USD): по кнопке CryptoBot — выбор монеты, иначе сразу счёт.
             data = (f"{CALLBACK_PREFIX}coins:{product_id}" if method == "crypto" and info.get("crypto_assets")
                     else f"{CALLBACK_PREFIX}pay:{product_id}:{method}")
-            rows.append([InlineKeyboardButton(text=f"{label} — {amount}", callback_data=data)])
+            btn_style = "success" if method == "sbp" else "primary"
+            rows.append([_inline_btn(text=f"{label} — {amount}", callback_data=data, style=btn_style)])
         if back:
-            rows.append([InlineKeyboardButton(text=BACK_TEXT, callback_data=f"{CALLBACK_PREFIX}plans")])
+            rows.append([_inline_btn(text=BACK_TEXT, callback_data=f"{CALLBACK_PREFIX}plans")])
         text = f"📅 <b>{escape(_plan_names(product, offered)[1])}</b>\n\n{self._method_text}"
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def coin_offer(self, product_id: str) -> tuple[str, Any] | None:
         """Шаг 3 — монеты CryptoBot («💎 TON», «💵 USDT»…) для цены в фиате и «Назад» к способам оплаты."""
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        from aiogram.types import InlineKeyboardMarkup
 
         info, offered = await self._offered(self._offer_products)
         product = next((p for p in offered if p["id"] == product_id), None)
         crypto = next((m for m in _methods(info, product) if m[0] == "crypto"), None) if product else None
         if crypto is None or not info.get("crypto_assets"):
             return None
-        buttons = [InlineKeyboardButton(text=f"{ASSET_ICONS.get(a, '🪙')} {_asset_name(a)}",
-                                        callback_data=f"{CALLBACK_PREFIX}pay:{product_id}:crypto:{a}")
-                   for a in info["crypto_assets"]]
+        buttons = [_inline_btn(
+            text=f"{ASSET_ICONS.get(a, '🪙')} {_asset_name(a)}",
+            callback_data=f"{CALLBACK_PREFIX}pay:{product_id}:crypto:{a}",
+            style="primary",
+        ) for a in info["crypto_assets"]]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-        rows.append([InlineKeyboardButton(text=BACK_TEXT, callback_data=f"{CALLBACK_PREFIX}plan:{product_id}")])
-        text = (f"📅 <b>{escape(_plan_names(product, offered)[1])}</b>\n\n"
-                f"💎 CryptoBot — <b>{crypto[2]}</b>. Сумму в монете CryptoBot посчитает по текущему курсу.\n\n"
+        rows.append([_inline_btn(text=BACK_TEXT, callback_data=f"{CALLBACK_PREFIX}plan:{product_id}")])
+        text = (f"📅 <b>{escape(_plan_names(product, offered)[1])}</b>\n"
+                f"💎 CryptoBot — <b>{crypto[2]}</b>\n\n"
                 f"{self._coin_text}")
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -429,7 +435,7 @@ class PlateshClient:
             except (PlateshError, aiohttp.ClientError, asyncio.TimeoutError):
                 await callback.answer(UNAVAILABLE_TEXT, show_alert=True)
                 return
-            await show(callback, self._offer_text, markup, None, edit=True)
+            await show(callback, self._offer_text, markup, "HTML", edit=True)
 
         @router.callback_query(F.data.startswith(f"{CALLBACK_PREFIX}pay:"))
         async def on_pay(callback: CallbackQuery) -> None:
@@ -687,9 +693,31 @@ def _asset_name(asset: str) -> str:
     return ASSET_NAMES.get(asset, asset)
 
 
+def _inline_btn(
+    text: str,
+    *,
+    style: str | None = None,
+    icon_custom_emoji_id: str | None = None,
+    **kwargs: Any,
+):
+    """InlineKeyboardButton с поддержкой Bot API 9.4 (style / icon_custom_emoji_id) и фоллбэком."""
+    from aiogram.types import InlineKeyboardButton
+
+    fields = getattr(InlineKeyboardButton, "model_fields", {})
+    extra: dict[str, Any] = {}
+    if style and "style" in fields:
+        extra["style"] = style
+    if icon_custom_emoji_id and "icon_custom_emoji_id" in fields:
+        extra["icon_custom_emoji_id"] = icon_custom_emoji_id
+    return InlineKeyboardButton(text=text, **kwargs, **extra)
+
+
 def _methods(info: dict[str, Any], product: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Способы оплаты товара: (method, подпись, цена)."""
     methods = []
+    if product.get("price_sbp") is not None and "sbp" in info["payments"]:
+        sbp_currency = info.get("sbp_currency", "RUB")
+        methods.append(("sbp", "⚡ СБП", f"{product['price_sbp']} {CURRENCY_SIGNS.get(sbp_currency, sbp_currency)}"))
     if product.get("price_stars") is not None and "stars" in info["payments"]:
         methods.append(("stars", "⭐ Telegram Stars", f"{product['price_stars']} ⭐"))
     if product.get("price_crypto") is not None and "crypto" in info["payments"]:
