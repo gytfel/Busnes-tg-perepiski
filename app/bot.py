@@ -76,8 +76,14 @@ BUSINESS_PAYWALL_TEXT = (
     "До оплаты сообщения не сохраняются.</blockquote>\n\n"
     "<i>Выберите подходящий тариф ниже:</i>"
 )
-METHOD_TEXT = "Выберите способ оплаты:"
-COIN_TEXT = "Выберите монету:"
+METHOD_TEXT = (
+    "<blockquote><b>Выберите способ оплаты</b>\n"
+    "Доступ активируется автоматически сразу после подтверждения платежа.</blockquote>"
+)
+COIN_TEXT = (
+    "<blockquote><b>Выберите монету для оплаты</b>\n"
+    "Сумма пересчитается автоматически по текущему курсу CryptoBot.</blockquote>"
+)
 
 
 def connect_platesh(config: Config) -> PlateshClient | None:
