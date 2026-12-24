@@ -7,7 +7,12 @@ import os
 from datetime import datetime, timezone
 
 from aiogram import Bot
-from aiogram.types import FSInputFile, Message, User
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
+
+try:
+    from aiogram.types import CopyTextButton
+except ImportError:  # aiogram < 3.15 (до Bot API 7.11)
+    CopyTextButton = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
@@ -112,17 +117,35 @@ async def get_bot_username(bot: Bot) -> str | None:
 
 
 def build_connect_guide(bot_username: str | None = None) -> str:
-    """Краткая инструкция по подключению бота к Telegram Business."""
+    """Краткая инструкция по подключению бота к аккаунту через «Автоматизация чатов»."""
     clean = (bot_username or "").strip().lstrip("@")
     handle = f"<code>@{esc(clean)}</code>" if clean else "username этого бота"
     return (
         "🚀 <b>Как подключить бота (3 шага):</b>\n"
         "<blockquote>"
-        "1. Откройте <b>Настройки → Telegram Business → Чат-боты</b>.\n"
-        f"2. Введите {handle}.\n"
-        "3. Выберите <b>«Все чаты»</b> (или нужные) и сохраните."
+        "1. Откройте свой профиль и нажмите <b>«Изм.»</b>\n"
+        "2. Прокрутите вниз и найдите <b>«Автоматизация чатов»</b>.\n"
+        f"3. Введите {handle} и нажмите <b>«Добавить»</b> (выберите <b>«Все чаты»</b>)."
         "</blockquote>\n"
-        "После сохранения бот пришлёт сюда подтверждение. Нужен <b>Telegram Premium</b>."
+        "<i>В старой версии Telegram: Настройки → Telegram Business → Чат-боты.</i>\n"
+        "После добавления бот пришлёт сюда подтверждение."
+    )
+
+
+def build_connect_markup(bot_username: str | None = None) -> InlineKeyboardMarkup | None:
+    """Кнопка быстрого копирования @username (если доступна в установленном aiogram)."""
+    clean = (bot_username or "").strip().lstrip("@")
+    if not clean or CopyTextButton is None:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Скопировать @username",
+                    copy_text=CopyTextButton(text=f"@{clean}"),
+                )
+            ]
+        ]
     )
 
 
